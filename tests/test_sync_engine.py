@@ -12,7 +12,7 @@ from tests.helpers import insert_source, make_job
 def test_sync_knobs_honour_env(monkeypatch):
     monkeypatch.delenv("JH_SYNC_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("JH_SYNC_LIMIT", raising=False)
-    assert sync_engine.get_sync_interval_seconds() == 300
+    assert sync_engine.get_sync_interval_seconds() == 1800
     assert sync_engine.get_sync_limit() == 85
 
     monkeypatch.setenv("JH_SYNC_INTERVAL_SECONDS", "21600")
@@ -22,7 +22,7 @@ def test_sync_knobs_honour_env(monkeypatch):
 
     monkeypatch.setenv("JH_SYNC_INTERVAL_SECONDS", "not-a-number")
     monkeypatch.setenv("JH_SYNC_LIMIT", "0")
-    assert sync_engine.get_sync_interval_seconds() == 300
+    assert sync_engine.get_sync_interval_seconds() == 1800
     assert sync_engine.get_sync_limit() == 1
 
 

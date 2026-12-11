@@ -191,7 +191,7 @@ function showTab(next, focus = false) {
   $("tab-alerts").classList.toggle("hidden", tab !== "alerts");
   $("board-summary").classList.toggle("hidden", tab !== "jobs");
   $("btn-ai-search").classList.toggle("hidden", tab === "saved");
-  $("btn-fast-sync").classList.toggle("hidden", tab !== "jobs" && tab !== "sources");
+  $("btn-fast-sync").classList.toggle("hidden", !account.user?.is_admin || (tab !== "jobs" && tab !== "sources"));
   $("btn-add-modal").classList.toggle("hidden", ["resume", "applications", "alerts"].includes(tab));
   $("add-label").textContent = tab === "sources" ? "Add career site" : "Add posting";
   document.querySelectorAll(".main-nav [data-tab]").forEach((link) => {
@@ -231,7 +231,7 @@ async function loadStats() {
     $("nav-applications-count").classList.toggle("hidden", !stats.applications);
     $("nav-alert-count").textContent = numbers.format(stats.unread_notifications || 0);
     $("nav-alert-count").classList.toggle("hidden", !stats.unread_notifications);
-    renderProviders(stats.providers);
+    if (account.user?.is_admin) renderProviders(stats.providers);
     if (stats.sync_state?.running) showSyncState(stats.sync_state);
     if (!syncBusy) {
       const failed = stats.last_sync?.status === "error";
@@ -741,6 +741,9 @@ function setAuthMode(mode) {
   account.authMode = mode === "signup" ? "signup" : "login";
   const signup = account.authMode === "signup";
   $("auth-name-field").classList.toggle("hidden", !signup);
+  $("auth-email-label").textContent = signup ? "Email" : "Email or username";
+  $("auth-email").type = signup ? "email" : "text";
+  $("auth-email").autocomplete = signup ? "email" : "username";
   $("auth-submit").textContent = signup ? "Create account" : "Sign in";
   $("auth-password").autocomplete = signup ? "new-password" : "current-password";
   $("auth-types").querySelectorAll("[data-auth-mode]").forEach((button) => {
@@ -755,6 +758,7 @@ function setAuthMode(mode) {
 
 function updateAccountUI() {
   const user = account.user;
+  const isAdmin = Boolean(user?.is_admin);
   $("account-label").textContent = user ? (user.name || user.email) : "Sign in";
   $("btn-account").title = user ? `Signed in as ${user.email}` : "Sign in or create an account";
   $("auth-signed-out").classList.toggle("hidden", Boolean(user));
@@ -762,6 +766,9 @@ function updateAccountUI() {
   $("auth-who").textContent = user
     ? `Signed in as ${user.name ? `${user.name} · ` : ""}${user.email}`
     : "";
+  $("admin-providers-panel")?.classList.toggle("hidden", !isAdmin);
+  $("btn-fast-sync")?.classList.toggle("hidden", !isAdmin || (tab !== "jobs" && tab !== "sources"));
+  $("btn-deep-sync")?.classList.toggle("hidden", !isAdmin);
   if (typeof updateApplicationButton === "function" && $("job-modal").open) updateApplicationButton();
 }
 
@@ -824,6 +831,13 @@ async function signOut() {
     return;
   }
   account.user = null;
+  if (typeof resumeState !== "undefined") {
+    resumeState.base = null;
+    resumeState.editingBase = false;
+    resumeState.tailored = null;
+    if (typeof renderBaseResume === "function") renderBaseResume();
+  }
+  if ($("providers-list")) $("providers-list").innerHTML = "";
   updateAccountUI();
   syncEventSource?.close();
   syncEventSource = null;

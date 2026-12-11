@@ -336,7 +336,7 @@ export default function JobDetailPage() {
                     Tailored Resume &amp; Outreach Kit
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Generated with {tailored.provider_used || "local"} matcher
+                    Generated with {tailored.provider_used === "ai" ? "AI" : tailored.provider_used || "local"} matcher
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">

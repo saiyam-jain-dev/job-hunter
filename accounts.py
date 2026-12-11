@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import sqlite3
@@ -182,8 +183,13 @@ def create_user(conn: sqlite3.Connection, email: str, password: str, name: str =
     email = normalize_email(email)
     if conn.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
         raise ValueError("An account with that email already exists")
-    # The first account on an install is its admin (see ensure_schema).
-    is_first_admin = 0 if conn.execute("SELECT 1 FROM users WHERE is_admin = 1").fetchone() else 1
+    # When JH_ADMIN_USERNAME is configured, only that account is admin;
+    # otherwise the first account on a fresh install becomes admin.
+    configured_admin = os.environ.get("JH_ADMIN_USERNAME", "").strip()
+    if configured_admin:
+        is_first_admin = 0
+    else:
+        is_first_admin = 0 if conn.execute("SELECT 1 FROM users WHERE is_admin = 1").fetchone() else 1
     try:
         cur = conn.execute(
             "INSERT INTO users (email, name, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -198,12 +204,40 @@ def create_user(conn: sqlite3.Connection, email: str, password: str, name: str =
     return public_user(row)
 
 
-def authenticate(conn: sqlite3.Connection, email: str, password: str) -> dict[str, Any] | None:
-    try:
-        email = normalize_email(email)
-    except ValueError:
+def ensure_admin_account(
+    conn: sqlite3.Connection, username: str, password: str, name: str = "Admin"
+) -> dict[str, Any] | None:
+    """Create or update the env-configured admin account (username or email)."""
+    ident = (username or "").strip().casefold()
+    if not ident or not password:
         return None
-    row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+    pw_hash = hash_password(password)
+    row = conn.execute("SELECT * FROM users WHERE email = ?", (ident,)).fetchone()
+    if row:
+        needs_pw = not verify_password(password, row["password_hash"])
+        if not row["is_admin"] or needs_pw:
+            conn.execute(
+                "UPDATE users SET is_admin = 1, password_hash = ? WHERE id = ?",
+                (pw_hash if needs_pw else row["password_hash"], row["id"]),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+        return public_user(row)
+    cur = conn.execute(
+        "INSERT INTO users (email, name, password_hash, is_admin, created_at) VALUES (?, ?, ?, 1, ?)",
+        (ident, (name or "Admin").strip()[:120], pw_hash, utc_iso()),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return public_user(row)
+
+
+def authenticate(conn: sqlite3.Connection, email: str, password: str) -> dict[str, Any] | None:
+    ident = (email or "").strip().casefold()
+    if not ident or any(ch.isspace() for ch in ident):
+        verify_password(password, _dummy_hash())
+        return None
+    row = conn.execute("SELECT * FROM users WHERE email = ?", (ident,)).fetchone()
     if not row:
         # Spend the same PBKDF2 time as a real check; otherwise response
         # timing reveals which emails are registered.

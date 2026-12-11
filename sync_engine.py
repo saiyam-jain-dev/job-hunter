@@ -67,7 +67,9 @@ async def subscribe_sync_events() -> AsyncIterator[str]:
 def _make_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=httpx.Timeout(12.0, connect=5.0),
-        limits=httpx.Limits(max_connections=100, max_keepalive_connections=50),
+        # Swappable pools sized for small VMs: 60 concurrent fetches with
+        # 100 sockets and multi-MB HTML bodies thrash a 1 GB box.
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         follow_redirects=True,
     )
 
@@ -263,14 +265,14 @@ async def run_sync(mode: str = "fast", limit: int | None = None) -> dict[str, An
 
     async with _SYNC_LOCK:
         batch_limit = limit or (85 if mode == "fast" else 400)
-        # JH_SYNC_CONCURRENCY caps parallel source fetches. The defaults
-        # (60/80) suit a beefy server; on a small VM (1-2 GB RAM) every
-        # concurrent fetch + HTML parse competes with API responses, so
-        # set e.g. JH_SYNC_CONCURRENCY=10 there (see DEPLOY.md/.env.example).
+        # JH_SYNC_CONCURRENCY caps parallel source fetches. Defaults are
+        # deliberately small (10/15): this app is typically deployed on
+        # a 1 GB free VM, where 60-way fetching + HTML parsing starves
+        # API responses. Raise it on bigger machines via env.
         try:
             concurrency = max(1, int(os.environ.get("JH_SYNC_CONCURRENCY", "")))
         except ValueError:
-            concurrency = 60 if mode == "fast" else 80
+            concurrency = 10 if mode == "fast" else 15
         t0 = time.perf_counter()
         run_id = None
         sources = []
@@ -377,11 +379,13 @@ async def run_sync(mode: str = "fast", limit: int | None = None) -> dict[str, An
 
 def get_sync_interval_seconds() -> int:
     """Scheduler interval, read lazily so a .env value loaded after import
-    (server lifespan) still takes effect; malformed values fall back."""
+    (server lifespan) still takes effect; malformed values fall back.
+    Default 30 min: most ATS boards change daily, and re-syncing every
+    5 min keeps a small VM permanently busy serving stale-ish data."""
     try:
-        return max(60, int(os.environ.get("JH_SYNC_INTERVAL_SECONDS", "300")))
+        return max(60, int(os.environ.get("JH_SYNC_INTERVAL_SECONDS", "1800")))
     except ValueError:
-        return 300
+        return 1800
 
 
 SYNC_INTERVAL_SECONDS = get_sync_interval_seconds()

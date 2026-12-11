@@ -81,6 +81,7 @@ def test_manual_job_roundtrip_and_search(client):
 
 
 def test_saved_job_toggle(client):
+    _signup(client)
     _add_job(id="test:1:saved")
     assert client.put("/api/jobs/test:1:saved/saved", json={"saved": True}).json() == {
         "id": "test:1:saved",
@@ -121,6 +122,7 @@ def test_salary_like_filter_escapes_wildcards(client):
 
 
 def test_resume_upload_and_get(client):
+    _signup(client)
     raw_text = """Jane Doe
 jane@acme.com
 Skills: Python, Django
@@ -139,6 +141,7 @@ Experience:
 
 
 def test_resume_save_normalizes_and_invalidates_tailored_cache(client):
+    _signup(client)
     raw_text = """Jane Doe
 jane@acme.com
 Skills: Python, Django
@@ -187,6 +190,7 @@ Experience:
 
 
 def test_save_tailored_cv_normalizes_bullets(client):
+    _signup(client)
     raw_text = """Jane Doe
 jane@acme.com
 Skills: Python
@@ -235,6 +239,7 @@ def test_smart_search_returns_plan_without_crashing(client):
 
 
 def test_save_resume_without_resume_returns_404(client):
+    _signup(client)
     assert client.put("/api/resume", json={"name": "Nobody"}).status_code == 404
 
 
@@ -278,22 +283,21 @@ def test_auth_signup_login_logout_me(client):
 def test_saved_jobs_are_scoped_per_account(client):
     _add_job(id="test:1:scoped")
 
-    # Anonymous save lands in the legacy table.
-    assert client.put("/api/jobs/test:1:scoped/saved", json={"saved": True}).status_code == 200
-    assert client.get("/api/jobs", params={"saved_only": True}).json()["total"] == 1
+    # Anonymous visitors cannot save jobs or view saved jobs.
+    assert client.put("/api/jobs/test:1:scoped/saved", json={"saved": True}).status_code == 401
 
-    _signup(client)
-    # A fresh account does not see the anonymous saved job.
+    _signup(client, email="user1@acme.com")
     assert client.get("/api/jobs", params={"saved_only": True}).json()["total"] == 0
 
-    client.put("/api/jobs/test:1:scoped/saved", json={"saved": True})
+    assert client.put("/api/jobs/test:1:scoped/saved", json={"saved": True}).status_code == 200
     assert client.get("/api/jobs", params={"saved_only": True}).json()["total"] == 1
     assert client.get("/api/stats").json()["saved_jobs"] == 1
 
-    # The anonymous view is untouched.
+    # A second account has its own empty saved list; anonymous view has 0.
     client.cookies.clear()
-    assert client.get("/api/jobs", params={"saved_only": True}).json()["total"] == 1
-    assert client.get("/api/stats").json()["saved_jobs"] == 1
+    assert client.get("/api/stats").json()["saved_jobs"] == 0
+    _signup(client, email="user2@acme.com")
+    assert client.get("/api/jobs", params={"saved_only": True}).json()["total"] == 0
 
 
 def test_resumes_are_scoped_per_account(client):
@@ -303,19 +307,21 @@ Skills: Python, Django
 Experience:
 - Built APIs with Python
 """
-    anon = client.post("/api/resume", data={"text": raw_text, "provider": "local"}).json()
-    assert client.get("/api/resume").json()["resume"]["id"] == anon["id"]
-
-    _signup(client)
+    # Anonymous visitors cannot upload and see no resume.
+    assert client.post("/api/resume", data={"text": raw_text, "provider": "local"}).status_code == 401
     assert client.get("/api/resume").json()["resume"] is None
 
-    user_resume = client.post("/api/resume", data={"text": raw_text, "provider": "local"}).json()
-    assert user_resume["id"] != anon["id"]
-    assert client.get("/api/resume").json()["resume"]["id"] == user_resume["id"]
+    _signup(client, email="user1@acme.com")
+    assert client.get("/api/resume").json()["resume"] is None
 
-    # Anonymous resume is preserved separately.
+    user1_resume = client.post("/api/resume", data={"text": raw_text, "provider": "local"}).json()
+    assert client.get("/api/resume").json()["resume"]["id"] == user1_resume["id"]
+
+    # Second account does not see the first user's resume, nor does an anonymous visitor.
     client.cookies.clear()
-    assert client.get("/api/resume").json()["resume"]["id"] == anon["id"]
+    assert client.get("/api/resume").json()["resume"] is None
+    _signup(client, email="user2@acme.com")
+    assert client.get("/api/resume").json()["resume"] is None
 
 
 def test_saved_search_notifications_and_applications_require_auth(client):

@@ -130,6 +130,14 @@ def _load_env_sources() -> None:
 async def lifespan(_app: FastAPI):
     _load_env_sources()
     init_db()
+    admin_user = os.environ.get("JH_ADMIN_USERNAME", "").strip()
+    admin_pass = os.environ.get("JH_ADMIN_PASSWORD", "")
+    if admin_user and admin_pass:
+        conn = get_conn()
+        try:
+            accounts.ensure_admin_account(conn, admin_user, admin_pass, os.environ.get("JH_ADMIN_NAME", "Admin"))
+        finally:
+            conn.close()
     scheduler = asyncio.create_task(daily_scheduler_loop())
     try:
         yield
@@ -307,23 +315,27 @@ class SaveJobBody(BaseModel):
 def _get_latest_resume(
     conn, user_id: int | None = None, *, include_raw: bool = False
 ) -> dict[str, Any] | None:
+    if user_id is None:
+        return None
     # Most callers only need id + parsed_json. Selecting * also drags the
     # (potentially 100KB) raw_text column into every job-list request.
     cols = "*" if include_raw else "id, filename, parsed_json, updated_at, user_id"
-    if user_id is None:
-        row = conn.execute(
-            f"SELECT {cols} FROM resumes WHERE user_id IS NULL ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-    else:
-        row = conn.execute(
-            f"SELECT {cols} FROM resumes WHERE user_id = ? ORDER BY id DESC LIMIT 1",
-            (user_id,),
-        ).fetchone()
+    row = conn.execute(
+        f"SELECT {cols} FROM resumes WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+        (user_id,),
+    ).fetchone()
     if not row:
         return None
     d = dict(row)
     d["parsed"] = json.loads(d["parsed_json"])
     return d
+
+
+def _mask_provider_used(provider_used: str | None, *, is_admin: bool = False) -> str:
+    value = str(provider_used or "")
+    if not value or is_admin or value.startswith("local"):
+        return value
+    return "ai"
 
 
 def _load_resume_parsed(user_id: int | None) -> dict[str, Any] | None:
@@ -924,12 +936,14 @@ def _stats_globals(conn) -> dict[str, Any]:
 
 @app.get("/api/stats")
 def api_stats(request: Request) -> dict[str, Any]:
-    user_id = _user_id(request)
+    user = _current_user(request)
+    user_id = user["id"] if user else None
+    is_admin = bool(user and user.get("is_admin"))
     conn = get_conn()
     try:
         globals_ = _stats_globals(conn)
         if user_id is None:
-            saved_jobs = conn.execute("SELECT COUNT(*) FROM saved_jobs").fetchone()[0]
+            saved_jobs = 0
             application_count = unread_notifications = 0
         else:
             saved_jobs = conn.execute(
@@ -951,7 +965,7 @@ def api_stats(request: Request) -> dict[str, Any]:
             "last_sync": dict(last_sync) if last_sync else None,
             "sync_state": get_sync_state(),
             "sync_interval_seconds": get_sync_interval_seconds(),
-            "providers": get_configured_providers(),
+            "providers": get_configured_providers() if is_admin else [],
         }
     finally:
         conn.close()
@@ -1075,7 +1089,9 @@ async def api_smart_search(body: SmartSearchBody, request: Request) -> dict[str,
     q = body.query.strip()
     if not q:
         raise HTTPException(status_code=400, detail="Search query is required")
-    user_id = _user_id(request)
+    user = _current_user(request)
+    user_id = user["id"] if user else None
+    is_admin = bool(user and user.get("is_admin"))
 
     if body.plan is not None and body.plan.query == q:
         plan = body.plan.model_dump()
@@ -1089,7 +1105,7 @@ async def api_smart_search(body: SmartSearchBody, request: Request) -> dict[str,
         "work_mode": work_mode,
         "keywords": keywords,
         "intent_summary": str(plan.get("intent_summary") or "")[:240],
-        "provider_used": str(plan.get("provider_used") or "")[:40],
+        "provider_used": _mask_provider_used(str(plan.get("provider_used") or "")[:40], is_admin=is_admin),
     }
     fts_expr = _fts_expression(keywords, "OR", 6)
     if not fts_expr and not work_mode:
@@ -1262,7 +1278,9 @@ def _load_job_row(job_id: str, user_id: int | None) -> dict[str, Any]:
         conn.close()
 
 
-def _load_job_detail(job_id: str, user_id: int | None, row_dict: dict[str, Any]) -> dict[str, Any]:
+def _load_job_detail(
+    job_id: str, user_id: int | None, row_dict: dict[str, Any], *, is_admin: bool = False
+) -> dict[str, Any]:
     conn = get_conn()
     try:
         resume = _get_latest_resume(conn, user_id)
@@ -1286,7 +1304,7 @@ def _load_job_detail(job_id: str, user_id: int | None, row_dict: dict[str, Any])
                     "cover_letter": t_dict["cover_letter"],
                     "hr_email_subject": t_dict["hr_email_subject"],
                     "hr_email_body": t_dict["hr_email_body"],
-                    "provider_used": t_dict["provider_used"],
+                    "provider_used": _mask_provider_used(t_dict["provider_used"], is_admin=is_admin),
                     "created_at": t_dict["created_at"],
                 }
         application = None
@@ -1310,36 +1328,33 @@ def _load_job_detail(job_id: str, user_id: int | None, row_dict: dict[str, Any])
 @app.get("/api/jobs/{job_id:path}")
 async def api_job_detail(job_id: str, request: Request) -> dict[str, Any]:
     # All DB/matcher work is synchronous; keep it off the event loop.
-    user_id = await asyncio.to_thread(_user_id, request)
+    user = await asyncio.to_thread(_current_user, request)
+    user_id = user["id"] if user else None
+    is_admin = bool(user and user.get("is_admin"))
     row_dict = await asyncio.to_thread(_load_job_row, job_id, user_id)
     if not (row_dict.get("description") or "").strip():
         row_dict = await _maybe_enrich_job(job_id, row_dict)
-    return await asyncio.to_thread(_load_job_detail, job_id, user_id, row_dict)
+    return await asyncio.to_thread(_load_job_detail, job_id, user_id, row_dict, is_admin=is_admin)
 
 
 @app.put("/api/jobs/{job_id:path}/saved")
 def api_save_job(job_id: str, body: SaveJobBody, request: Request) -> dict[str, Any]:
-    user_id = _user_id(request)
+    user = _require_user(request)
+    user_id = user["id"]
     conn = get_conn()
     try:
         if not conn.execute("SELECT 1 FROM jobs WHERE id = ?", (job_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Job not found")
-        if user_id is None:
-            if body.saved:
-                conn.execute("INSERT OR IGNORE INTO saved_jobs (job_id) VALUES (?)", (job_id,))
-            else:
-                conn.execute("DELETE FROM saved_jobs WHERE job_id = ?", (job_id,))
+        if body.saved:
+            conn.execute(
+                "INSERT OR IGNORE INTO user_saved_jobs (user_id, job_id, created_at) VALUES (?, ?, ?)",
+                (user_id, job_id, utc_iso()),
+            )
         else:
-            if body.saved:
-                conn.execute(
-                    "INSERT OR IGNORE INTO user_saved_jobs (user_id, job_id, created_at) VALUES (?, ?, ?)",
-                    (user_id, job_id, utc_iso()),
-                )
-            else:
-                conn.execute(
-                    "DELETE FROM user_saved_jobs WHERE user_id = ? AND job_id = ?",
-                    (user_id, job_id),
-                )
+            conn.execute(
+                "DELETE FROM user_saved_jobs WHERE user_id = ? AND job_id = ?",
+                (user_id, job_id),
+            )
         conn.commit()
         return {"id": job_id, "is_saved": body.saved}
     finally:
@@ -1563,7 +1578,9 @@ async def api_upload_resume(
     text: str | None = Form(default=None),
     provider: str = Form(default="auto"),
 ) -> dict[str, Any]:
-    user_id = _user_id(request)
+    user = _require_user(request)
+    user_id = user["id"]
+    is_admin = bool(user.get("is_admin"))
     if file is not None:
         # Read at most the cap + 1 byte so an oversized upload cannot be
         # loaded unbounded into memory.
@@ -1600,13 +1617,18 @@ async def api_upload_resume(
     finally:
         conn.close()
 
-    return {"id": rid, "filename": filename, "parsed": parsed, "provider_used": used}
+    return {
+        "id": rid,
+        "filename": filename,
+        "parsed": parsed,
+        "provider_used": _mask_provider_used(used, is_admin=is_admin),
+    }
 
 
 @app.put("/api/resume")
 def api_save_resume(body: dict[str, Any], request: Request, resume_id: int | None = None) -> dict[str, Any]:
     normalized = _normalize_resume(body)
-    user_id = _user_id(request)
+    user_id = _require_user(request)["id"]
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -1722,7 +1744,9 @@ def _store_tailoring(job_id: str, resume_id: int, result: dict[str, Any], user_i
 
 @app.post("/api/jobs/{job_id:path}/tailor")
 async def api_tailor_job(job_id: str, body: TailorBody, request: Request) -> dict[str, Any]:
-    user_id = _user_id(request)
+    user = _require_user(request)
+    user_id = user["id"]
+    is_admin = bool(user.get("is_admin"))
     context = await asyncio.to_thread(_load_tailor_context, job_id, body.resume_id, user_id)
     resume = context["resume"]
     job_dict = context["job"]
@@ -1730,17 +1754,27 @@ async def api_tailor_job(job_id: str, body: TailorBody, request: Request) -> dic
     if not body.fresh:
         cached = await asyncio.to_thread(_load_cached_tailoring, job_id, resume["id"])
         if cached:
-            return {**cached, "cached": True, "resume_id": resume["id"]}
+            return {
+                **cached,
+                "provider_used": _mask_provider_used(cached.get("provider_used"), is_admin=is_admin),
+                "cached": True,
+                "resume_id": resume["id"],
+            }
 
     result = await tailor_resume_for_job(resume["parsed"], job_dict, preferred_provider=body.provider)
     await asyncio.to_thread(_store_tailoring, job_id, resume["id"], result, user_id)
-    return {**result, "cached": False, "resume_id": resume["id"]}
+    return {
+        **result,
+        "provider_used": _mask_provider_used(result.get("provider_used"), is_admin=is_admin),
+        "cached": False,
+        "resume_id": resume["id"],
+    }
 
 
 @app.put("/api/jobs/{job_id:path}/tailor")
 def api_save_tailored_cv(job_id: str, body: SaveCvBody, request: Request) -> dict[str, Any]:
     normalized_cv = _normalize_resume(body.tailored_cv)
-    user_id = _user_id(request)
+    user_id = _require_user(request)["id"]
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")

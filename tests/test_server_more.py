@@ -82,6 +82,7 @@ def test_job_list_item_omits_internal_fields(client):
 
 
 def test_get_resume_strips_raw_fields(client):
+    assert client.post("/api/auth/signup", json={"email": "jane@acme.com", "password": "supersecret"}).status_code == 200
     raw_text = """Jane Doe
 jane@acme.com
 Skills: Python, Django
@@ -111,6 +112,50 @@ def test_security_headers_on_stats(client):
         "font-src 'self' https://fonts.gstatic.com; "
         "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
     )
+
+
+def test_configured_admin_username_and_hidden_providers(isolated_db, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import server
+
+    async def _noop_scheduler():
+        return None
+
+    monkeypatch.setattr(server, "daily_scheduler_loop", _noop_scheduler)
+    monkeypatch.setattr(server, "_load_env_sources", lambda: None)
+    monkeypatch.setenv("JH_ADMIN_USERNAME", "owneradmin")
+    monkeypatch.setenv("JH_ADMIN_PASSWORD", "owner-secret-123")
+
+    with TestClient(server.app) as c:
+        # Legacy user_id IS NULL resume must never leak to anonymous visitors.
+        conn = isolated_db.get_conn()
+        try:
+            conn.execute(
+                "INSERT INTO resumes (filename, raw_text, parsed_json, updated_at, user_id) VALUES (?, ?, ?, ?, NULL)",
+                ("secret.pdf", "secret", '{"name": "Owner"}', "2026-01-01T00:00:00Z"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        assert c.get("/api/resume").json()["resume"] is None
+
+        # Anonymous /api/stats must hide configured LLM providers.
+        assert c.get("/api/stats").json()["providers"] == []
+
+        # Regular signup is NOT admin when JH_ADMIN_USERNAME is configured.
+        signup = c.post("/api/auth/signup", json={"email": "visitor@acme.com", "password": "supersecret"})
+        assert signup.status_code == 200
+        assert signup.json()["user"]["is_admin"] is False
+        assert c.get("/api/stats").json()["providers"] == []
+        assert c.post("/api/sync").status_code == 403
+
+        # Admin can log in with plain username + password and see providers.
+        c.cookies.clear()
+        login = c.post("/api/auth/login", json={"email": "owneradmin", "password": "owner-secret-123"})
+        assert login.status_code == 200
+        assert login.json()["user"]["is_admin"] is True
+        assert len(c.get("/api/stats").json()["providers"]) > 0
 
 
 # ── Experience filtering via precomputed columns ─────────────────────────────

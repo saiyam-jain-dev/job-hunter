@@ -35,6 +35,9 @@ def client(isolated_db, monkeypatch):
         return None
 
     monkeypatch.setattr(server, "daily_scheduler_loop", _noop_scheduler)
+    monkeypatch.setattr(server, "_load_env_sources", lambda: None)
+    for var in ("JH_ADMIN_USERNAME", "JH_ADMIN_PASSWORD", "JH_ADMIN_NAME"):
+        monkeypatch.delenv(var, raising=False)
     from fastapi.testclient import TestClient
 
     with TestClient(server.app) as test_client:

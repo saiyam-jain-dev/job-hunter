@@ -6,3 +6,6 @@ __pycache__/
 node_modules/
 .next/
 dist/
+.github/workflows/deploy-oracle.yml
+deploy/oracle/
+ai-cardio/

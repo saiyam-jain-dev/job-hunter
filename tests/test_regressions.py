@@ -223,6 +223,7 @@ def test_logout_revokes_access_token(client):
 
 
 def test_saved_jobs_survive_freshness_window(client):
+    _signup(client)
     _add_job(id="test:1:old", posted_at="2020-01-01T00:00:00Z")
     assert client.get("/api/jobs").json()["total"] == 0
     assert (
@@ -242,6 +243,7 @@ def test_role_filter_matches_department(client):
 def test_resume_upload_size_limit(client, monkeypatch):
     import server
 
+    _signup(client)
     monkeypatch.setattr(server, "MAX_RESUME_BYTES", 1024)
     resp = client.post(
         "/api/resume",

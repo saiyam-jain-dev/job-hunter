@@ -7,7 +7,7 @@ API — deploy **only the backend** and you're done. No Vercel, no Next.js,
 no CORS: page, API, SSE, and login cookies are all same-origin.
 
 ```
-Browser ──► Render free (or Oracle VM) ──► FastAPI: UI at / + /api/*
+Browser ──► Host (e.g. Render) ──► FastAPI: UI at / + /api/*
                                             ├─ SQLite (data/jobhunter.db)
                                             ├─ background sync scheduler
                                             └─ LLM providers (Groq/OpenRouter/…)
@@ -28,7 +28,6 @@ one backend, accounts, and database.
 | Host | Cost | Notes |
 |---|---|---|
 | **Render Free** ⭐ recommended | $0 | Easiest. Sleeps after ~15 min idle (first request after sleep takes ~1 min), 750 h/month. Ephemeral disk: DB resets on redeploy/restart — the app auto-syncs all sources on startup when the DB is empty. |
-| **Oracle Cloud Always Free VM** | $0 forever | Truly free 24/7 (ARM VM, persistent disk), no sleeping. DIY setup — ready-made installer/systemd/Caddy files in `deploy/oracle/`. Best if you want always-on. |
 | Hugging Face Spaces (Docker) | $0 | Sleeps when idle; persistent storage is paid. |
 | Fly.io / Railway | not sustainably free | Trials/credits only. |
 | Vercel (backend) | — | Not suitable (see above). |
@@ -47,8 +46,7 @@ one backend, accounts, and database.
    **Never paste keys into git or chat — only into Render's env UI.**
 4. Deploy. First boot creates the DB and the scheduler starts the
    initial sync automatically (watch Logs; jobs appear within minutes).
-5. Open your service URL, create your account (**Sign in → Create
-   account** on the home page) — the first account on a fresh DB is admin.
+5. Open your service URL and sign in with your configured admin account (`JH_ADMIN_USERNAME` / `JH_ADMIN_PASSWORD`), or create a regular user account (**Sign in → Create account**).
    That's the whole deployment: UI and API are live at the same origin.
 
 Notes:
@@ -77,33 +75,7 @@ fits the 750 free hours. Pick one (or both):
 This makes the backend effectively always-on. It can still restart on
 deploys (brief downtime + ephemeral DB, see above).
 
-**B. Oracle Cloud Always Free VM (truly always-on, no pinging)**
-
-1. Create an account at oracle.com/cloud/free. In your home region,
-   create a VM: **VM.Standard.A1.Flex** (ARM, e.g. 2–4 cores/12–24 GB —
-   Always Free quota) or the smaller AMD micro shape, Ubuntu 22.04+.
-   If you get “out of host capacity”, try another availability domain
-   or retry later — demand fluctuates.
-2. SSH in and run the installer from a clone of this repo:
-   `sudo JOBHUNTER_REPO=https://github.com/<you>/job-hunter.git bash deploy/oracle/install.sh`
-   It installs Python + Caddy, a venv, the backend as a systemd service
-   (`deploy/oracle/jobhunter.service`, single worker on 127.0.0.1:8011),
-   and an HTTPS reverse-proxy config (`deploy/oracle/Caddyfile.example`).
-3. Fill `/opt/jobhunter/.env` (JWT secret + API keys, `JWT_COOKIE_SECURE=true`),
-   point a DNS A record at the VM, put that hostname in `/etc/caddy/Caddyfile`,
-   and `systemctl restart jobhunter caddy`.
-4. In the OCI console, open ports **80/443** in the VCN Security List
-   for this VM (and allow them through the host firewall if enabled).
-5. Open `https://<your-hostname>` — the FastAPI UI and API are both
-   live there (no Vercel needed). Optionally point Vercel's
-   `FASTAPI_URL` at it for the Next.js UI instead.
-
-The SQLite DB lives on the VM disk and persists across restarts.
-Note: Oracle may reclaim Always Free instances that stay near-idle for
-a week; JobHunter's 5-minute scheduler checks plus regular syncs keep
-it non-idle, but don't rely on the VM as the only copy of anything precious.
-
-**C. Home server (also $0):** run the same systemd setup on any
+**B. Home server (also $0):** run the app on any
 cast-off PC/Raspberry Pi at home and expose it with a free
 Cloudflare Tunnel (`cloudflared`) — no open ports needed. Reliability
 then depends on your home power/internet.
@@ -111,7 +83,7 @@ then depends on your home power/internet.
   resumes, saved jobs, and tailored drafts (jobs re-sync automatically;
   user data does not). For persistence later: upgrade to a Render
   persistent disk and set `JH_DB_PATH=/var/data/jobhunter.db`
-  (see `.env.example`), or move to the Oracle VM route.
+  (see `.env.example`).
 
 ## Optional: Next.js frontend on Vercel
 
@@ -159,7 +131,7 @@ as a trial — watch logs for the first days. Known limits:
   saturates CPU/disk and page loads take 10–60s. Set
   `JH_SYNC_INTERVAL_SECONDS=21600`, `JH_SYNC_LIMIT=25`,
   `JH_SYNC_CONCURRENCY=10` in `.env` and restart — API queries then
-  answer in well under 2s. (`/api/stats` aggregates are cached 30s by
+  answer in well under 2s. (`/api/stats` aggregates are cached 5 min by
   default via `JH_STATS_CACHE_SECONDS`.)
 - **Keys:** env vars only; never commit `.env`; rotate any key that was
   ever pasted into chat/git/screenshots.

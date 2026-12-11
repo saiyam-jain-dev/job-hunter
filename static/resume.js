@@ -461,7 +461,11 @@ function updateDraftMailLink() {
 }
 
 function renderTailoredResult(result) {
-  const provider = result.provider_used?.startsWith("local-") ? "Local draft" : result.provider_used;
+  const provider = result.provider_used?.startsWith("local-")
+    ? "Local draft"
+    : result.provider_used === "ai"
+      ? "AI draft"
+      : result.provider_used;
   const changes = cvList(result.changes);
   $("tailor-changes").innerHTML = `
     <div class="tailor-change-head"><strong>Changes to your resume</strong>${provider ? `<span class="pill">${esc(provider)}</span>` : ""}</div>
