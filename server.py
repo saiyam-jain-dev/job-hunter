@@ -14,6 +14,8 @@ from typing import Any
 from datetime import datetime, timedelta, timezone
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -21,6 +23,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import accounts
 import auth_jwt
+import db as _db
+import time
 from connectors import detect_source_from_url, enrich_job_detail, is_web_url
 from db import BASE_DIR, bulk_upsert_jobs, get_conn, init_db, utc_iso
 from extractors import (
@@ -52,6 +56,7 @@ from sync_engine import (
 )
 
 STATIC_DIR = BASE_DIR / "static"
+_MATCH_SORT_CANDIDATES = 1000
 logger = logging.getLogger(__name__)
 MAX_RESUME_BYTES = 10 * 1024 * 1024
 MAX_RESUME_TEXT_CHARS = 1_000_000
@@ -136,15 +141,50 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="JobHunter", lifespan=lifespan)
+
+
+def _cors_origins() -> list[str]:
+    """Cross-origin allowlist from CORS_ORIGINS (comma-separated).
+
+    Empty (default) = no CORS: the Vercel frontend proxies /api/* to
+    this backend via Next rewrites, so browsers stay same-origin.
+    Set it only for direct cross-origin calls (then also set
+    JWT_COOKIE_SAMESITE=none so cookies are sent cross-site).
+    """
+    raw = os.environ.get("CORS_ORIGINS", "")
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+_cors_allowed = _cors_origins()
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_allowed,
+    allow_credentials=bool(_cors_allowed),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.middleware("http")
 async def _security_headers_middleware(request: Request, call_next):
+    # Production hardening: hide the interactive API docs/schema when
+    # JH_DISABLE_DOCS=true (preset in render.yaml). Read per-request so
+    # the .env loaded at startup is honored, not just process env.
+    if os.environ.get("JH_DISABLE_DOCS", "").lower() in ("1", "true", "yes", "on") and (
+        request.url.path in ("/docs", "/redoc", "/openapi.json")
+    ):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
+    if request.url.path.startswith("/static/"):
+        # Repeat visits shouldn't re-download CSS/JS; ETags still
+        # revalidate promptly after the short max-age.
+        response.headers["Cache-Control"] = "public, max-age=300"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self'; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
@@ -647,7 +687,11 @@ def _read_jobs(
             cutoff_date = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime(
                 "%Y-%m-%d"
             )
-            where.append("j.posted_at != '' AND date(substr(j.posted_at, 1, 10)) >= date(?)")
+            # posted_at values are ISO timestamps starting YYYY-MM-DD, so a
+            # plain string comparison matches date(...)>=cutoff semantics
+            # AND can use idx_jobs_active_posted (the date(substr(...))
+            # expression forced a full scan + sort over every active job).
+            where.append("j.posted_at >= ?")
             params.append(cutoff_date)
         if fts_expr:
             where.append("j.id IN (SELECT job_id FROM jobs_fts WHERE jobs_fts MATCH ?)")
@@ -694,25 +738,44 @@ def _read_jobs(
 
         date_order = "ASC" if sort == "oldest" else "DESC"
         order_by = f"j.posted_at {date_order}, j.fetched_at {date_order}, j.id ASC"
-        score_column = ""
+
         if sort == "match" and matcher:
-            def match_score(title: str, skills_json: str, description: str) -> int:
-                return matcher({"title": title, "skills_json": skills_json, "description": description})["match_percent"]
+            # Score only the newest _MATCH_SORT_CANDIDATES candidates in
+            # Python. The previous SQL UDF scored EVERY matching row
+            # (tens of thousands of matcher calls inside SQLite) before
+            # LIMIT applied - tens of seconds on a small VM.
+            candidate_rows = conn.execute(
+                f"""
+                SELECT j.*, s.job_id IS NOT NULL AS is_saved
+                FROM jobs j {saved_join}
+                WHERE {where_sql}
+                ORDER BY {order_by}
+                LIMIT ?
+                """,
+                (*join_params, *params, _MATCH_SORT_CANDIDATES),
+            ).fetchall()
 
-            conn.create_function("match_score", 3, match_score, deterministic=True)
-            score_column = ", match_score(j.title, j.skills_json, j.description) AS match_score"
-            order_by = f"match_score DESC, {order_by}"
+            def _match_score(row: Any) -> int:
+                return matcher(
+                    {"title": row["title"], "skills_json": row["skills_json"], "description": row["description"]}
+                )["match_percent"]
 
-        rows = conn.execute(
-            f"""
-            SELECT j.*, s.job_id IS NOT NULL AS is_saved{score_column}
-            FROM jobs j {saved_join}
-            WHERE {where_sql}
-            ORDER BY {order_by}
-            LIMIT ? OFFSET ?
-            """,
-            (*join_params, *params, limit, offset),
-        ).fetchall()
+            scored = sorted(
+                candidate_rows,
+                key=lambda r: (-_match_score(r), -(r["posted_at"] or ""), -(r["fetched_at"] or ""), r["id"]),
+            )
+            rows = scored[offset : offset + limit]
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT j.*, s.job_id IS NOT NULL AS is_saved
+                FROM jobs j {saved_join}
+                WHERE {where_sql}
+                ORDER BY {order_by}
+                LIMIT ? OFFSET ?
+                """,
+                (*join_params, *params, limit, offset),
+            ).fetchall()
         return {
             "total": total,
             "items": [_serialize_job_row(row, matcher=matcher) for row in rows],
@@ -735,23 +798,73 @@ def api_health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+_STATS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _stats_globals(conn) -> dict[str, Any]:
+    """Global /api/stats aggregates, cached briefly.
+
+    These COUNT/GROUP BY queries scan tens of thousands of index
+    entries; on a small/throttled VM disk that is seconds per call and
+    /api/stats fires on every page load. Counts change slowly (sync
+    batches), so a short TTL (JH_STATS_CACHE_SECONDS, default 30s,
+    0 disables) trades negligible staleness for instant responses.
+    Per-user counts are computed fresh in the endpoint (saves must
+    reflect immediately). Keyed by the live db.DB_PATH so isolated
+    test databases never share entries.
+    """
+    try:
+        ttl = max(0, int(os.environ.get("JH_STATS_CACHE_SECONDS", "30")))
+    except ValueError:
+        ttl = 30
+    key = str(_db.DB_PATH)
+    now = time.monotonic()
+    if ttl:
+        hit = _STATS_CACHE.get(key)
+        if hit and hit[0] > now:
+            cached = hit[1]
+            return {**cached, "platforms": [dict(r) for r in cached["platforms"]]}
+    total_sources, enabled_sources, synced_sources = conn.execute(
+        """
+        SELECT COUNT(*), COUNT(CASE WHEN enabled = 1 THEN 1 END), COUNT(last_fetched_at)
+        FROM sources WHERE platform != 'manual'
+        """
+    ).fetchone()
+    total_jobs, hr_jobs = conn.execute(
+        """
+        SELECT COUNT(*), COALESCE(SUM(CASE WHEN has_hr_email = 1 THEN 1 ELSE 0 END), 0)
+        FROM jobs WHERE is_active = 1
+        """
+    ).fetchone()
+    platforms = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT platform, COUNT(*) AS jobs
+            FROM jobs WHERE is_active = 1
+            GROUP BY platform ORDER BY jobs DESC
+            """
+        ).fetchall()
+    ]
+    payload: dict[str, Any] = {
+        "total_sources": total_sources,
+        "enabled_sources": enabled_sources,
+        "synced_sources": synced_sources,
+        "total_jobs": total_jobs,
+        "jobs_with_hr_email": hr_jobs,
+        "platforms": platforms,
+    }
+    if ttl:
+        _STATS_CACHE[key] = (now + ttl, {**payload, "platforms": [dict(r) for r in platforms]})
+    return payload
+
+
 @app.get("/api/stats")
 def api_stats(request: Request) -> dict[str, Any]:
     user_id = _user_id(request)
     conn = get_conn()
     try:
-        total_sources, enabled_sources, synced_sources = conn.execute(
-            """
-            SELECT COUNT(*), COUNT(CASE WHEN enabled = 1 THEN 1 END), COUNT(last_fetched_at)
-            FROM sources WHERE platform != 'manual'
-            """
-        ).fetchone()
-        total_jobs, hr_jobs = conn.execute(
-            """
-            SELECT COUNT(*), COALESCE(SUM(CASE WHEN has_hr_email = 1 THEN 1 ELSE 0 END), 0)
-            FROM jobs WHERE is_active = 1
-            """
-        ).fetchone()
+        globals_ = _stats_globals(conn)
         if user_id is None:
             saved_jobs = conn.execute("SELECT COUNT(*) FROM saved_jobs").fetchone()[0]
             application_count = unread_notifications = 0
@@ -766,27 +879,12 @@ def api_stats(request: Request) -> dict[str, Any]:
                 "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND read_at IS NULL",
                 (user_id,),
             ).fetchone()[0]
-        platforms = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT platform, COUNT(*) AS jobs
-                FROM jobs WHERE is_active = 1
-                GROUP BY platform ORDER BY jobs DESC
-                """
-            ).fetchall()
-        ]
         last_sync = conn.execute("SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1").fetchone()
         return {
-            "total_sources": total_sources,
-            "enabled_sources": enabled_sources,
-            "synced_sources": synced_sources,
-            "total_jobs": total_jobs,
-            "jobs_with_hr_email": hr_jobs,
+            **globals_,
             "saved_jobs": saved_jobs,
             "applications": application_count,
             "unread_notifications": unread_notifications,
-            "platforms": platforms,
             "last_sync": dict(last_sync) if last_sync else None,
             "sync_state": get_sync_state(),
             "sync_interval_seconds": get_sync_interval_seconds(),
@@ -1865,4 +1963,12 @@ def api_apply_job(job_id: str, body: ApplyBody, request: Request) -> dict[str, A
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("server:app", host="127.0.0.1", port=8000, reload=False)
+    # HOST/PORT env: local default 127.0.0.1:8000; hosts like Render,
+    # Railway, or a VM set HOST=0.0.0.0 and PORT to their assigned port.
+    uvicorn.run(
+        "server:app",
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8000")),
+        workers=1,
+        reload=False,
+    )

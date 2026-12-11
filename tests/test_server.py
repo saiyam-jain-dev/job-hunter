@@ -17,6 +17,26 @@ def _add_job(**overrides):
         conn.close()
 
 
+def test_cors_origins_parsing(monkeypatch):
+    import server
+
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    assert server._cors_origins() == []
+
+    monkeypatch.setenv("CORS_ORIGINS", "https://app.vercel.app, https://admin.example.com ,")
+    assert server._cors_origins() == ["https://app.vercel.app", "https://admin.example.com"]
+
+
+def test_docs_hidden_when_jh_disable_docs(client, monkeypatch):
+    monkeypatch.setenv("JH_DISABLE_DOCS", "true")
+    assert client.get("/docs").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+    assert client.get("/api/health").status_code == 200
+
+    monkeypatch.delenv("JH_DISABLE_DOCS")
+    assert client.get("/openapi.json").status_code == 200
+
+
 def test_stats_on_empty_database(client):
     response = client.get("/api/stats")
     assert response.status_code == 200
@@ -24,6 +44,15 @@ def test_stats_on_empty_database(client):
     assert data["total_jobs"] == 0
     assert data["total_sources"] == len(db.BULK_PORTAL_SOURCES)
     assert data["platforms"] == []
+
+
+def test_stats_globals_cached_until_disabled(client, monkeypatch):
+    assert client.get("/api/stats").json()["total_jobs"] == 0
+    _add_job(id="test:stats-cache")
+    # Global aggregates are cached (default 30s): still the old count.
+    assert client.get("/api/stats").json()["total_jobs"] == 0
+    monkeypatch.setenv("JH_STATS_CACHE_SECONDS", "0")
+    assert client.get("/api/stats").json()["total_jobs"] == 1
 
 
 def test_manual_job_roundtrip_and_search(client):

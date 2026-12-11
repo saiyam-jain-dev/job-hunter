@@ -1,0 +1,41 @@
+# Render Blueprint - backend only. FastAPI serves the UI at / too
+# (single-service deployment). The Next.js frontend on Vercel is
+# optional - see DEPLOY.md.
+# Free plan: service sleeps when idle and wakes on first request (~1 min).
+# Filesystem is ephemeral on free: SQLite resets on redeploy/restart and
+# the app auto-syncs all sources on startup when the DB is empty.
+services:
+  - type: web
+    name: jobhunter-backend
+    runtime: python
+    plan: free
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    # Single worker is required: scheduler, SSE subscribers, provider
+    # cooldowns and SQLite WAL state are in-process.
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /api/health
+    envVars:
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: JWT_COOKIE_SECURE
+        value: "true"
+      - key: JH_TRUST_PROXY
+        value: "true"
+      - key: JH_RATE_LIMIT_ENABLED
+        value: "true"
+      - key: JH_DISABLE_DOCS
+        value: "true"
+      # Optional: direct cross-origin calls (not needed when the Vercel
+      # frontend proxies /api/* via Next rewrites). If set, also set
+      # JWT_COOKIE_SAMESITE=none on the backend.
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEYS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false

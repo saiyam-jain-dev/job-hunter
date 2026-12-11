@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,7 +13,9 @@ from extractors import extract_experience, parse_experience_years
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
-DB_PATH = DATA_DIR / "jobhunter.db"
+# JH_DB_PATH lets a deployment point SQLite at a mounted persistent disk
+# (e.g. Render paid disk, a VM volume); unset keeps the local default.
+DB_PATH = Path(os.environ.get("JH_DB_PATH", "").strip() or DATA_DIR / "jobhunter.db")
 SLUGS_PATH = DATA_DIR / "slugs.json"
 
 # Prioritized platforms with verified single-request JSON/HTML coverage.
@@ -80,6 +83,7 @@ def utc_iso(dt: datetime | None = None) -> str:
 def get_conn() -> sqlite3.Connection:
     """Open a tuned WAL-mode SQLite connection for fast concurrent reads & batch writes."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL;")
@@ -154,6 +158,8 @@ def init_db() -> None:
                 ON sources(enabled, priority DESC, next_fetch_at ASC);
             CREATE INDEX IF NOT EXISTS idx_sources_platform
                 ON sources(platform, enabled);
+            CREATE INDEX IF NOT EXISTS idx_sources_fetched
+                ON sources(last_fetched_at) WHERE last_fetched_at IS NOT NULL;
 
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY,
@@ -185,6 +191,8 @@ def init_db() -> None:
                 ON jobs(is_active, posted_at DESC, fetched_at DESC);
             CREATE INDEX IF NOT EXISTS idx_jobs_platform
                 ON jobs(platform, is_active);
+            CREATE INDEX IF NOT EXISTS idx_jobs_active_platform
+                ON jobs(is_active, platform);
             CREATE INDEX IF NOT EXISTS idx_jobs_work_mode
                 ON jobs(work_mode, is_active);
             CREATE INDEX IF NOT EXISTS idx_jobs_hr_email

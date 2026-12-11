@@ -1,0 +1,8 @@
+# Copy to /etc/caddy/Caddyfile (replace the hostname). Caddy obtains a
+# free Let's Encrypt certificate automatically for public hostnames.
+# For an IP-only deployment without a domain, use http://<ip> { ... }
+# and skip HTTPS (auth cookies then need JWT_COOKIE_SECURE=false).
+backend.yourdomain.com {
+	reverse_proxy 127.0.0.1:8011
+	encode gzip
+}

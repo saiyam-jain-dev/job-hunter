@@ -74,6 +74,14 @@ def _refresh_token_days() -> int:
 def _cookie_secure() -> bool:
     return _env_bool("JWT_COOKIE_SECURE")
 
+
+def _cookie_samesite() -> str:
+    """SameSite for auth cookies: "lax" (default, same-site/proxied
+    frontends), or "none" for direct cross-origin API calls from
+    another domain — which browsers only accept with Secure."""
+    value = os.environ.get("JWT_COOKIE_SAMESITE", "lax").strip().lower()
+    return value if value in ("lax", "strict", "none") else "lax"
+
 # In-memory token blacklist (jti -> exp timestamp). In production this should
 # be Redis-backed so it survives restarts and scales across workers.
 _REVOKED_TOKENS: dict[str, int] = {}
@@ -205,14 +213,16 @@ def require_rate_limit(request: Request, limiter: RateLimiter) -> None:
 
 def set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:
     """Set HttpOnly access + refresh token cookies."""
-    secure = _cookie_secure()
+    samesite = _cookie_samesite()
+    # SameSite=None is rejected by browsers without Secure.
+    secure = _cookie_secure() or samesite == "none"
     response.set_cookie(
         _ACCESS_TOKEN_COOKIE,
         access_token,
         max_age=_access_token_minutes() * 60,
         httponly=True,
         secure=secure,
-        samesite="lax",
+        samesite=samesite,
         path="/",
     )
     response.set_cookie(
@@ -221,7 +231,7 @@ def set_auth_cookies(response: Response, access_token: str, refresh_token: str) 
         max_age=(_refresh_token_days() * 86_400),
         httponly=True,
         secure=secure,
-        samesite="lax",
+        samesite=samesite,
         path="/",
     )
 

@@ -95,6 +95,19 @@ function toast(message, tone = "") {
 
 let refreshingAuth = null;
 
+// Combine a caller AbortController with a hard timeout so a wedged or
+// overloaded server fails into the error+retry UI instead of leaving
+// "Finding roles…" spinning forever. Returns the combined signal and
+// a cancel() to clear the timer when the request settles.
+function withTimeout(request, ms) {
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), ms);
+  const signal = typeof AbortSignal !== "undefined" && AbortSignal.any
+    ? AbortSignal.any([request.signal, timeout.signal])
+    : request.signal;
+  return { signal, cancel: () => clearTimeout(timer) };
+}
+
 async function fetchWithRetry(url, options) {
   try {
     return await fetch(url, options);
@@ -205,8 +218,9 @@ async function loadStats() {
   statsRequest?.abort();
   const request = new AbortController();
   statsRequest = request;
+  const timed = withTimeout(request, 20000);
   try {
-    const stats = await api("/api/stats", { signal: request.signal });
+    const stats = await api("/api/stats", { signal: timed.signal });
     if (request.signal.aborted) return;
     $("stat-jobs").textContent = numbers.format(stats.total_jobs);
     $("stat-sources").textContent = numbers.format(stats.synced_sources);
@@ -230,6 +244,8 @@ async function loadStats() {
     if (request.signal.aborted) return;
     for (const id of ["stat-jobs", "stat-sources", "stat-hr"]) if ($(id).textContent === "…") $(id).textContent = "N/A";
     if (!syncBusy) $("feed-time").textContent = "Status unavailable";
+  } finally {
+    timed.cancel();
   }
 }
 
@@ -421,16 +437,20 @@ async function loadJobs({ append = false } = {}) {
     $("smart-plan").classList.add("hidden");
     grid.innerHTML = emptyState("Finding roles…");
   }
+  let timed = null;
   try {
+    // Hard timeout: smart search may legitimately take ~15s (LLM plan),
+    // plain listing should answer in <2s - cap both instead of hanging.
+    timed = withTimeout(request, smart ? 45000 : 20000);
     let result;
     if (smart) {
       const { q, ...options } = filters;
       const body = { ...options, limit, offset, query: q, provider: "auto" };
       if (jobs.plan) body.plan = jobs.plan;
-      result = await api("/api/jobs/smart-search", jsonRequest("POST", body, request.signal));
+      result = await api("/api/jobs/smart-search", jsonRequest("POST", body, timed.signal));
     } else {
       const params = new URLSearchParams({ ...filters, limit, offset });
-      result = await api(`/api/jobs?${params}`, { signal: request.signal });
+      result = await api(`/api/jobs?${params}`, { signal: timed.signal });
     }
     if (request.signal.aborted) return;
     const sort = $("filter-sort");
@@ -460,13 +480,17 @@ async function loadJobs({ append = false } = {}) {
     if (append && result.items.length) grid.children[offset]?.querySelector("[data-open-job]")?.focus();
   } catch (error) {
     if (request.signal.aborted) return;
-    if (append) toast(error.message, "error");
+    const message = error?.name === "AbortError"
+      ? "The server took too long to respond (it may be syncing or waking up). Try again."
+      : error.message;
+    if (append) toast(message, "error");
     else {
       jobs.count = 0;
       $("jobs-meta").textContent = "Roles unavailable";
-      grid.innerHTML = emptyState("Couldn’t load roles", error.message, '<button type="button" class="btn btn-sm" data-retry-jobs>Try again</button>');
+      grid.innerHTML = emptyState("Couldn’t load roles", message, '<button type="button" class="btn btn-sm" data-retry-jobs>Try again</button>');
     }
   } finally {
+    timed?.cancel();
     if (jobs.request === request) {
       grid.setAttribute("aria-busy", "false");
       $("btn-load-more").disabled = false;

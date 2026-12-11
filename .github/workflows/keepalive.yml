@@ -1,0 +1,38 @@
+name: Keep backend awake
+
+# Render's free web services sleep after ~15 min without requests; the
+# first request after sleep takes ~1 min to wake. Pinging /api/health
+# every 5 minutes resets the idle timer so the backend stays up.
+# Total awake time (~720 h/month) fits Render's 750 free hours.
+#
+# Setup: Settings -> Secrets and variables -> Actions -> Variables ->
+#   BACKEND_HEALTH_URL = https://<your-backend>.onrender.com/api/health
+# (a public URL, so a repo *variable*, not a secret).
+#
+# Caveats: GitHub may delay/drop scheduled runs under load, and GitHub
+# auto-disables scheduled workflows after 60 days without repo activity
+# in public repos. An external pinger (UptimeRobot free, 5-min HTTPS
+# check on the same URL) is the more reliable primary option; this
+# workflow is a free backup. See DEPLOY.md.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping backend health endpoint
+        env:
+          HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL }}
+        run: |
+          if [ -z "$HEALTH_URL" ]; then
+            echo "BACKEND_HEALTH_URL repo variable is not set; skipping."
+            exit 0
+          fi
+          # --max-time must exceed Render's ~1 min wake-up time.
+          curl --fail --show-error --silent --max-time 120 "$HEALTH_URL"
+          echo "Backend is awake."

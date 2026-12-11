@@ -263,7 +263,14 @@ async def run_sync(mode: str = "fast", limit: int | None = None) -> dict[str, An
 
     async with _SYNC_LOCK:
         batch_limit = limit or (85 if mode == "fast" else 400)
-        concurrency = 60 if mode == "fast" else 80
+        # JH_SYNC_CONCURRENCY caps parallel source fetches. The defaults
+        # (60/80) suit a beefy server; on a small VM (1-2 GB RAM) every
+        # concurrent fetch + HTML parse competes with API responses, so
+        # set e.g. JH_SYNC_CONCURRENCY=10 there (see DEPLOY.md/.env.example).
+        try:
+            concurrency = max(1, int(os.environ.get("JH_SYNC_CONCURRENCY", "")))
+        except ValueError:
+            concurrency = 60 if mode == "fast" else 80
         t0 = time.perf_counter()
         run_id = None
         sources = []
@@ -380,6 +387,16 @@ def get_sync_interval_seconds() -> int:
 SYNC_INTERVAL_SECONDS = get_sync_interval_seconds()
 
 
+def get_sync_limit() -> int:
+    """Sources per scheduled sync (JH_SYNC_LIMIT, default 85). Small VMs
+    should lower this together with JH_SYNC_CONCURRENCY/INTERVAL so a
+    sync batch doesn't saturate CPU/disk and starve API responses."""
+    try:
+        return max(1, int(os.environ.get("JH_SYNC_LIMIT", "85")))
+    except ValueError:
+        return 85
+
+
 async def daily_scheduler_loop() -> None:
     """Automatically run an initial sync if DB is empty, then refresh every 5 minutes."""
     await asyncio.sleep(2.0)
@@ -399,7 +416,7 @@ async def daily_scheduler_loop() -> None:
                     should_run = True
 
             if should_run:
-                start_sync(mode="fast", limit=85)
+                start_sync(mode="fast", limit=get_sync_limit())
         except Exception:
             logger.exception("Could not schedule the career board sync")
 

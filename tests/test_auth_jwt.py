@@ -140,6 +140,25 @@ def test_auth_cookie_flags(client):
     assert "samesite=lax" in lowered
 
 
+def test_cookie_samesite_none_forces_secure(monkeypatch):
+    from fastapi import Response
+
+    monkeypatch.setenv("JWT_COOKIE_SAMESITE", "none")
+    monkeypatch.delenv("JWT_COOKIE_SECURE", raising=False)
+    assert auth_jwt._cookie_samesite() == "none"
+
+    response = Response()
+    auth_jwt.set_auth_cookies(response, "access", "refresh")
+    lowered = " ".join(
+        value.decode("latin-1") for key, value in response.raw_headers if key == b"set-cookie"
+    ).lower()
+    assert "samesite=none" in lowered
+    assert "secure" in lowered  # browsers require Secure with SameSite=None
+
+    monkeypatch.setenv("JWT_COOKIE_SAMESITE", "bogus")
+    assert auth_jwt._cookie_samesite() == "lax"
+
+
 # ── Rate limiter ─────────────────────────────────────────────────────────────
 
 

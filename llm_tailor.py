@@ -48,6 +48,10 @@ _RETRYABLE_STATUSES = {401, 402, 403, 404, 429, 502, 503}
 _PROVIDER_COOLDOWNS: dict[tuple[str, Any], float] = {}
 _COOLDOWN_STATUSES = {401, 403, 404, 429}
 _COOLDOWN_SECONDS = 60.0
+# 429s on free models are usually daily quotas, not per-minute blips:
+# skipping that model+key for a few minutes avoids re-racing a dead
+# combination on every call before failing over to the next model.
+_COOLDOWN_429_SECONDS = 300.0
 _EXPAND_CACHE_MAX_ENTRIES = 128
 _EXPAND_QUERY_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _GEMINI_MODEL_DEFAULT = "gemini-3.5-flash-lite"
@@ -129,7 +133,8 @@ def _http_status_of(exc: Exception) -> int | None:
 
 def _set_cooldown(key: tuple[str, Any], status_code: int | None) -> None:
     if status_code in _COOLDOWN_STATUSES:
-        _PROVIDER_COOLDOWNS[key] = time.monotonic() + _COOLDOWN_SECONDS
+        seconds = _COOLDOWN_429_SECONDS if status_code == 429 else _COOLDOWN_SECONDS
+        _PROVIDER_COOLDOWNS[key] = time.monotonic() + seconds
 
 
 def _is_cooled_down(key: tuple[str, Any]) -> bool:
@@ -231,6 +236,12 @@ def _get_openrouter_keys() -> list[str]:
     return [k.strip() for k in raw.split(",") if k.strip()]
 
 
+def _openrouter_models() -> list[str]:
+    raw = os.environ.get("OPENROUTER_MODELS") or os.environ.get("OPENROUTER_MODEL") or "openrouter/free"
+    models = [m.strip() for m in raw.split(",") if m.strip()]
+    return models or ["openrouter/free"]
+
+
 def get_configured_providers() -> list[dict[str, Any]]:
     """Inspect available LLM providers in environment."""
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
@@ -247,7 +258,8 @@ def get_configured_providers() -> list[dict[str, Any]]:
             "configured": bool(or_keys),
             "key_count": or_key_count,
             "active_key": active_num,
-            "model": os.environ.get("OPENROUTER_MODEL", "openrouter/free"),
+            "model": _openrouter_models()[0],
+            "models": _openrouter_models(),
         },
         {"id": "gemini", "name": "Google Gemini API", "configured": bool(gemini_key), "model": _gemini_model()},
         {"id": "openai", "name": "OpenAI API (API Key)", "configured": bool(openai_key), "model": os.environ.get("OPENAI_MODEL", "gpt-4o-mini")},
@@ -313,8 +325,8 @@ async def call_free_llm(system_prompt: str, user_prompt: str, preferred_provider
         async def _openrouter_attempt(
             idx: int, key: str, model: str
         ) -> tuple[str | None, str, int, str | None]:
-            label = f"openrouter/key#{idx + 1}"
-            prefix = f"openrouter[key#{idx + 1}]"
+            label = f"openrouter/{model}/key#{idx + 1}"
+            prefix = f"openrouter[{model},key#{idx + 1}]"
             try:
                 r = await client.post(
                     "https://openrouter.ai/api/v1/chat/completions",
@@ -335,7 +347,7 @@ async def call_free_llm(system_prompt: str, user_prompt: str, preferred_provider
                     },
                 )
                 if r.status_code in _RETRYABLE_STATUSES:
-                    _set_cooldown(("openrouter", idx), r.status_code)
+                    _set_cooldown(("openrouter", idx, model), r.status_code)
                     return None, label, idx, f"{prefix}: HTTP {r.status_code}"
                 r.raise_for_status()
                 payload = r.json()
@@ -345,7 +357,7 @@ async def call_free_llm(system_prompt: str, user_prompt: str, preferred_provider
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                _set_cooldown(("openrouter", idx), _http_status_of(exc))
+                _set_cooldown(("openrouter", idx, model), _http_status_of(exc))
                 return None, label, idx, f"{prefix}: {_provider_error(exc)}"
 
         for provider in order:
@@ -365,31 +377,32 @@ async def call_free_llm(system_prompt: str, user_prompt: str, preferred_provider
                 errors.extend(merged_errors[k] for k in sorted(merged_errors))
 
             if provider == "openrouter" and or_keys:
-                model = os.environ.get("OPENROUTER_MODEL", "openrouter/free")
                 start_idx = _OR_KEY_INDEX % len(or_keys)
-                attempts = []
-                skipped_errors = {}
-                last_idx = start_idx
-                for offset in range(len(or_keys)):
-                    idx = (start_idx + offset) % len(or_keys)
-                    last_idx = idx
-                    if _is_cooled_down(("openrouter", idx)):
-                        skipped_errors[offset] = f"openrouter[key#{idx + 1}]: cooldown"
-                    else:
-                        attempts.append(
-                            (offset, f"openrouter[key#{idx + 1}]", _openrouter_attempt(idx, or_keys[idx], model))
-                        )
-                outcome, race_errors = await _race_attempts(attempts)
-                if outcome is not None:
-                    text, label, winning_idx, _error = outcome
-                    _OR_KEY_INDEX = winning_idx
-                    return text, label
-                # Sequential-equivalent final update: the old loop set the
-                # index to (idx + 1) % len on every failure, i.e. to
-                # (last logical idx + 1) % len after the final failure.
-                _OR_KEY_INDEX = (last_idx + 1) % len(or_keys)
-                merged_errors = {**skipped_errors, **race_errors}
-                errors.extend(merged_errors[k] for k in sorted(merged_errors))
+                for model in _openrouter_models():
+                    attempts = []
+                    skipped_errors = {}
+                    last_idx = start_idx
+                    for offset in range(len(or_keys)):
+                        idx = (start_idx + offset) % len(or_keys)
+                        last_idx = idx
+                        # Cooldowns are scoped per (key, model): exhausting
+                        # today's quota on model A must not block model B
+                        # with the same key - failover is the whole point.
+                        if _is_cooled_down(("openrouter", idx, model)):
+                            skipped_errors[offset] = f"openrouter[{model},key#{idx + 1}]: cooldown"
+                        else:
+                            attempts.append(
+                                (offset, f"openrouter[key#{idx + 1}]", _openrouter_attempt(idx, or_keys[idx], model))
+                            )
+                    outcome, race_errors = await _race_attempts(attempts)
+                    if outcome is not None:
+                        text, label, winning_idx, _error = outcome
+                        _OR_KEY_INDEX = winning_idx
+                        return text, label
+                    _OR_KEY_INDEX = (last_idx + 1) % len(or_keys)
+                    start_idx = _OR_KEY_INDEX
+                    merged_errors = {**skipped_errors, **race_errors}
+                    errors.extend(merged_errors[k] for k in sorted(merged_errors))
 
             if provider == "gemini" and gemini_key:
                 gemini_model = _gemini_model()

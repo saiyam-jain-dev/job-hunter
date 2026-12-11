@@ -30,6 +30,7 @@ def _clear_provider_env(monkeypatch):
         "OPENROUTER_API_KEYS",
         "OPENROUTER_API_KEY",
         "OPENROUTER_MODEL",
+        "OPENROUTER_MODELS",
         "GEMINI_API_KEY",
         "GEMINI_MODEL",
         "OPENAI_API_KEY",
@@ -75,11 +76,14 @@ class _FakeAsyncClient:
         self.__class__.calls.append((url, model, auth))
         ident = model or auth
         delay, status = self.__class__.behaviour.get(ident, (0.0, 200))
-        # OpenRouter attempts share a model; key them by bearer token.
+        # OpenRouter attempts are keyed by bearer token, optionally
+        # scoped per model as "model|token" (for failover tests).
         if "openrouter" in url:
             token = auth.removeprefix("Bearer ")
             ident = token
-            delay, status = self.__class__.behaviour.get(token, (0.0, 200))
+            delay, status = self.__class__.behaviour.get(
+                f"{model}|{token}", self.__class__.behaviour.get(token, (0.0, 200))
+            )
         try:
             await asyncio.sleep(delay)
         except asyncio.CancelledError:
@@ -240,10 +244,39 @@ def test_openrouter_race_and_sticky_key(monkeypatch):
     }
 
     text, label = asyncio.run(llm_tailor.call_free_llm("sys", "user"))
-    assert label == "openrouter/key#2"
+    assert label == "openrouter/openrouter/free/key#2"
     assert text == "ok:key-two"
     assert llm_tailor._OR_KEY_INDEX == 1
     assert "key-one" in _FakeAsyncClient.cancelled
+
+
+def test_openrouter_model_failover_on_daily_limit(monkeypatch):
+    """Model A exhausts its daily quota (429) on every key; model B must
+    still be tried with the same keys (cooldowns are per model+key)."""
+    _clear_provider_env(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEYS", "key-one,key-two")
+    monkeypatch.setenv("OPENROUTER_MODELS", "model-a,model-b")
+    _install_fake_client(monkeypatch)
+    _FakeAsyncClient.behaviour = {
+        "model-a|key-one": (0.0, 429),
+        "model-a|key-two": (0.0, 429),
+        "model-b|key-one": (0.6, 200),  # slow-valid
+        "model-b|key-two": (0.01, 200),  # fast-valid wins
+    }
+
+    text, label = asyncio.run(llm_tailor.call_free_llm("sys", "user", preferred_provider="openrouter"))
+    assert text == "ok:key-two"
+    assert label == "openrouter/model-b/key#2"
+    assert ("openrouter", 0, "model-a") in llm_tailor._PROVIDER_COOLDOWNS
+    assert ("openrouter", 1, "model-a") in llm_tailor._PROVIDER_COOLDOWNS
+    assert ("openrouter", 1, "model-b") not in llm_tailor._PROVIDER_COOLDOWNS
+
+    # Next call: model-a is in cooldown, so it is not even attempted.
+    _FakeAsyncClient.calls.clear()
+    text2, label2 = asyncio.run(llm_tailor.call_free_llm("sys", "user", preferred_provider="openrouter"))
+    assert text2 == "ok:key-two"
+    assert label2 == "openrouter/model-b/key#2"
+    assert all(model != "model-a" for _url, model, _auth in _FakeAsyncClient.calls)
 
 
 def test_call_free_llm_outer_timeout_cancels_attempts(monkeypatch):
