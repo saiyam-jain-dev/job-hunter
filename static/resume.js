@@ -110,17 +110,35 @@ function renderCvSheet(cv, container, editable = false, template = "classic") {
   }).join("");
 
   const certifications = cvList(cv.certifications).join(" | ");
-  container.innerHTML = `
+  const header = `
     <header class="cv-heading">
       ${field("h1", cv.name, "name", "Name")}
       ${contact ? `<div class="cv-contact">${contact}</div>` : ""}
-    </header>
-    ${section("Summary", editable || cv.summary ? field("p", cv.summary, "summary", "Summary") : "")}
-    ${section("Skills", editable || cvList(cv.skills).length ? field("p", cvList(cv.skills).join(", "), "skills", "Skills separated by commas") : "")}
+    </header>`;
+  // Generic sections: render every heading present in the resume, in
+  // its original order and wording — nothing hardcoded, nothing dropped.
+  const resumeSections = cvList(cv.sections).filter((entry) => entry && entry.heading);
+  if (resumeSections.length) {
+    container.innerHTML = header + resumeSections.map((entry, index) => {
+      const items = cvList(entry.items);
+      const heading = field("h2", entry.heading, "heading", "Section heading", "sections", index);
+      if (!items.length) return `<section>${heading}</section>`;
+      if (items.length === 1) {
+        return `<section>${heading}${field("p", items[0], "items", "Section item", "sections", index, 0)}</section>`;
+      }
+      const list = items.map((item, itemIndex) => field("li", item, "items", "Section item", "sections", index, itemIndex)).join("");
+      return `<section>${heading}<ul class="cv-bullets">${list}</ul></section>`;
+    }).join("");
+    return;
+  }
+  container.innerHTML = `
+    ${header}
+    ${section("Summary", cv.summary ? field("p", cv.summary, "summary", "Summary") : "")}
+    ${section("Skills", cvList(cv.skills).length ? field("p", cvList(cv.skills).join(", "), "skills", "Skills separated by commas") : "")}
     ${section("Experience", experience)}
     ${section("Projects", projects)}
     ${section("Education", education)}
-    ${section("Certifications", editable || certifications ? field("p", certifications, "certifications", "Certifications separated by a vertical bar") : "")}
+    ${section("Certifications", certifications ? field("p", certifications, "certifications", "Certifications separated by a vertical bar") : "")}
   `;
 }
 
@@ -139,6 +157,16 @@ function readCvSheet(original, container) {
     for (const entry of cvList(cv[key])) {
       if (Array.isArray(entry?.bullets)) entry.bullets = entry.bullets.filter((bullet) => typeof bullet !== "string" || bullet.trim());
     }
+  }
+  if (Array.isArray(cv.sections)) {
+    cv.sections = cv.sections
+      .filter((entry) => typeof entry?.heading !== "string" || entry.heading.trim())
+      .map((entry) => ({
+        ...entry,
+        items: Array.isArray(entry?.items)
+          ? entry.items.filter((item) => typeof item !== "string" || item.trim())
+          : entry.items,
+      }));
   }
   return cv;
 }
