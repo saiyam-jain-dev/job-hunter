@@ -283,8 +283,15 @@ def test_auth_signup_login_logout_me(client):
 def test_saved_jobs_are_scoped_per_account(client):
     _add_job(id="test:1:scoped")
 
-    # Anonymous visitors cannot save jobs or view saved jobs.
+    # Anonymous visitors cannot save jobs or view saved jobs (even with legacy rows).
+    conn = db.get_conn()
+    try:
+        conn.execute("INSERT OR IGNORE INTO saved_jobs (job_id) VALUES (?)", ("test:1:scoped",))
+        conn.commit()
+    finally:
+        conn.close()
     assert client.put("/api/jobs/test:1:scoped/saved", json={"saved": True}).status_code == 401
+    assert client.get("/api/jobs", params={"saved_only": True}).json()["total"] == 0
 
     _signup(client, email="user1@acme.com")
     assert client.get("/api/jobs", params={"saved_only": True}).json()["total"] == 0

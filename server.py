@@ -707,15 +707,11 @@ def _read_jobs(
         conn.execute("BEGIN")
         resume = _get_latest_resume(conn, user_id)
         resume_parsed = resume["parsed"] if resume else None
-        if empty_query:
+        if empty_query or (saved_only and user_id is None):
             return {"total": 0, "items": [], "has_resume": bool(resume)}
         matcher = build_local_matcher(resume_parsed) if resume_parsed else None
-        if user_id is None:
-            saved_join = "LEFT JOIN saved_jobs s ON s.job_id = j.id"
-            join_params: list[Any] = []
-        else:
-            saved_join = "LEFT JOIN user_saved_jobs s ON s.job_id = j.id AND s.user_id = ?"
-            join_params = [user_id]
+        saved_join = "LEFT JOIN user_saved_jobs s ON s.job_id = j.id AND s.user_id = ?"
+        join_params: list[Any] = [user_id if user_id is not None else -1]
         where = ["s.job_id IS NOT NULL" if saved_only else "j.is_active = 1"]
         params: list[Any] = []
         # Only show jobs posted within the last max_age_days (default 30 days).
@@ -1258,12 +1254,8 @@ async def _maybe_enrich_job(job_id: str, row_dict: dict[str, Any]) -> dict[str, 
 def _load_job_row(job_id: str, user_id: int | None) -> dict[str, Any]:
     conn = get_conn()
     try:
-        if user_id is None:
-            saved_join = "LEFT JOIN saved_jobs s ON s.job_id = j.id"
-            join_params: list[Any] = []
-        else:
-            saved_join = "LEFT JOIN user_saved_jobs s ON s.job_id = j.id AND s.user_id = ?"
-            join_params = [user_id]
+        saved_join = "LEFT JOIN user_saved_jobs s ON s.job_id = j.id AND s.user_id = ?"
+        join_params: list[Any] = [user_id if user_id is not None else -1]
         row = conn.execute(
             f"""
             SELECT j.*, s.job_id IS NOT NULL AS is_saved
