@@ -648,6 +648,29 @@ def _matches_experience_legacy(exp_col: str, title: str, description: str, exp_f
     return _experience_tier_match(parsed, title, exp_filter, exp_text=exp_col or "")
 
 
+def _make_title_tier(terms: list[str]) -> Callable[[str | None], int]:
+    """Rank search hits by how many query terms appear in the job title."""
+    pats = [
+        re.compile(rf"\b{re.escape(t)}" + (r"\w*" if len(t) >= 3 else r"\b"), re.I)
+        for t in terms
+        if any(ch.isalnum() for ch in t)
+    ]
+    total = len(pats)
+    if not total:
+        return lambda _title: 0
+
+    def _tier(title: str | None) -> int:
+        text = title or ""
+        hits = sum(1 for p in pats if p.search(text))
+        if hits == total:
+            return 0
+        if hits > 0:
+            return 1
+        return 2
+
+    return _tier
+
+
 def _read_jobs(
     fts_expr: str,
     platform: str,
@@ -665,6 +688,7 @@ def _read_jobs(
     max_age_days: int = 30,
     location: str = "",
     role: str = "",
+    search_terms: list[str] | None = None,
 ) -> dict[str, Any]:
     conn = get_conn()
     try:
@@ -697,11 +721,16 @@ def _read_jobs(
             where.append("j.posted_at >= ?")
             params.append(cutoff_date)
         fts_cte = ""
+        fts_join = ""
         fts_cte_params: list[Any] = []
         if fts_expr:
-            fts_cte = "WITH fts_hits AS MATERIALIZED (SELECT job_id FROM jobs_meta_fts WHERE jobs_meta_fts MATCH ?) "
+            fts_cte = (
+                "WITH fts_hits AS MATERIALIZED ("
+                "SELECT job_id, bm25(jobs_meta_fts, 20.0, 1.0, 0.5, 2.0, 1.5) AS fts_rank "
+                "FROM jobs_meta_fts WHERE jobs_meta_fts MATCH ?) "
+            )
+            fts_join = "JOIN fts_hits fh ON fh.job_id = j.id"
             fts_cte_params = [fts_expr]
-            where.append("j.id IN (SELECT job_id FROM fts_hits)")
         if platform:
             where.append("j.platform = ?")
             params.append(platform)
@@ -738,12 +767,20 @@ def _read_jobs(
             params.append(f"%{_escape_like(salary)}%")
         where_sql = " AND ".join(where)
         total = conn.execute(
-            f"{fts_cte}SELECT COUNT(*) FROM jobs j {saved_join} WHERE {where_sql}",
+            f"{fts_cte}SELECT COUNT(*) FROM jobs j {fts_join} {saved_join} WHERE {where_sql}",
             (*fts_cte_params, *join_params, *params),
         ).fetchone()[0]
 
         date_order = "ASC" if sort == "oldest" else "DESC"
-        order_by = f"j.posted_at {date_order}, j.fetched_at {date_order}, j.id ASC"
+        if fts_expr and sort == "newest":
+            clean_terms = [t for t in (search_terms or []) if any(ch.isalnum() for ch in t)]
+            if clean_terms:
+                conn.create_function("title_tier", 1, _make_title_tier(clean_terms), deterministic=True)
+                order_by = "title_tier(j.title) ASC, j.posted_at DESC, j.fetched_at DESC, fh.fts_rank ASC, j.id ASC"
+            else:
+                order_by = "fh.fts_rank ASC, j.posted_at DESC, j.fetched_at DESC, j.id ASC"
+        else:
+            order_by = f"j.posted_at {date_order}, j.fetched_at {date_order}, j.id ASC"
 
         if sort == "match" and matcher:
             # Score only the newest _MATCH_SORT_CANDIDATES candidates in
@@ -753,7 +790,7 @@ def _read_jobs(
             candidate_rows = conn.execute(
                 f"""
                 {fts_cte}SELECT j.*, s.job_id IS NOT NULL AS is_saved
-                FROM jobs j {saved_join}
+                FROM jobs j {fts_join} {saved_join}
                 WHERE {where_sql}
                 ORDER BY {order_by}
                 LIMIT ?
@@ -789,7 +826,7 @@ def _read_jobs(
             rows = conn.execute(
                 f"""
                 {fts_cte}SELECT {cols}, s.job_id IS NOT NULL AS is_saved
-                FROM jobs j {saved_join}
+                FROM jobs j {fts_join} {saved_join}
                 WHERE {where_sql}
                 ORDER BY {order_by}
                 LIMIT ? OFFSET ?
@@ -824,19 +861,19 @@ _STATS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 def _stats_globals(conn) -> dict[str, Any]:
     """Global /api/stats aggregates, cached briefly.
 
-    These COUNT/GROUP BY queries scan tens of thousands of index
-    entries; on a small/throttled VM disk that is seconds per call and
+    These COUNT/GROUP BY queries scan tens of thousands of entries;
+    on a small/throttled VM disk a cold compute measured ~10s, and
     /api/stats fires on every page load. Counts change slowly (sync
-    batches), so a short TTL (JH_STATS_CACHE_SECONDS, default 30s,
-    0 disables) trades negligible staleness for instant responses.
-    Per-user counts are computed fresh in the endpoint (saves must
-    reflect immediately). Keyed by the live db.DB_PATH so isolated
-    test databases never share entries.
+    batches), so cache them for a few minutes
+    (JH_STATS_CACHE_SECONDS, default 300s, 0 disables) - sync_state,
+    last_sync and per-user counts are still computed fresh per call.
+    Keyed by the live db.DB_PATH so isolated test databases never
+    share entries.
     """
     try:
-        ttl = max(0, int(os.environ.get("JH_STATS_CACHE_SECONDS", "30")))
+        ttl = max(0, int(os.environ.get("JH_STATS_CACHE_SECONDS", "300")))
     except ValueError:
-        ttl = 30
+        ttl = 300
     key = str(_db.DB_PATH)
     now = time.monotonic()
     if ttl:
@@ -844,12 +881,18 @@ def _stats_globals(conn) -> dict[str, Any]:
         if hit and hit[0] > now:
             cached = hit[1]
             return {**cached, "platforms": [dict(r) for r in cached["platforms"]]}
-    total_sources, enabled_sources, synced_sources = conn.execute(
+    total_sources, enabled_sources = conn.execute(
         """
-        SELECT COUNT(*), COUNT(CASE WHEN enabled = 1 THEN 1 END), COUNT(last_fetched_at)
+        SELECT COUNT(*), COUNT(CASE WHEN enabled = 1 THEN 1 END)
         FROM sources WHERE platform != 'manual'
         """
     ).fetchone()
+    # Separate query so the planner can count the partial
+    # idx_sources_fetched index (few thousand entries) instead of
+    # scanning the whole sources table for COUNT(last_fetched_at).
+    synced_sources = conn.execute(
+        "SELECT COUNT(*) FROM sources WHERE last_fetched_at IS NOT NULL"
+    ).fetchone()[0]
     total_jobs, hr_jobs = conn.execute(
         """
         SELECT COUNT(*), COALESCE(SUM(CASE WHEN has_hr_email = 1 THEN 1 ELSE 0 END), 0)
@@ -1013,7 +1056,8 @@ def api_jobs(
     offset: int = Query(0, ge=0),
     max_age_days: int = Query(30, ge=1, le=365),
 ) -> dict[str, Any]:
-    fts_expr = _fts_expression(q.replace("-", " ").split(), "AND", 8)
+    terms = [t for t in q.replace("-", " ").split() if any(ch.isalnum() for ch in t)][:8]
+    fts_expr = _fts_expression(terms, "AND", 8)
     return _read_jobs(
         fts_expr, platform, work_mode, has_hr, experience, salary, remote_mode,
         sort, limit, offset, saved_only,
@@ -1022,6 +1066,7 @@ def api_jobs(
         max_age_days=max_age_days,
         location=location,
         role=role,
+        search_terms=terms,
     )
 
 
@@ -1067,6 +1112,7 @@ async def api_smart_search(body: SmartSearchBody, request: Request) -> dict[str,
         max_age_days=body.max_age_days,
         location=body.location,
         role=body.role,
+        search_terms=[t for t in q.replace("-", " ").split() if any(ch.isalnum() for ch in t)][:8],
     )
     return {**results, "plan": plan}
 
