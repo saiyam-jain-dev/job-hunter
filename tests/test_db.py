@@ -168,3 +168,75 @@ def test_get_due_sources_skips_future_and_disabled_rows(isolated_db):
         assert disabled not in due_ids
     finally:
         conn.close()
+
+
+def test_bulk_upsert_preserves_enriched_details_on_list_only_resync(isolated_db):
+    conn = db.get_conn()
+    try:
+        sid = insert_source(conn, platform="smartrecruiters", slug="acme")
+        # Initial list-only sync inserts empty description & location.
+        db.bulk_upsert_jobs(
+            conn,
+            sid,
+            [
+                {
+                    "id": "smartrecruiters:acme:1",
+                    "platform": "smartrecruiters",
+                    "company": "Acme",
+                    "title": "Python Engineer",
+                    "location": "",
+                    "work_mode": "Unspecified",
+                    "apply_url": "https://jobs.smartrecruiters.com/acme/1",
+                    "description": "",
+                    "content_hash": "hash-empty",
+                }
+            ],
+        )
+        # Detail enrichment fills description, location, skills, and FTS.
+        db.apply_enriched_job(
+            conn,
+            "smartrecruiters:acme:1",
+            {
+                "title": "Python Engineer",
+                "company": "Acme",
+                "location": "Remote, US",
+                "work_mode": "Remote",
+                "job_type": "Full-time",
+                "department": "Engineering",
+                "salary": "$140k",
+                "experience": "3+ years",
+                "hr_emails": ["jobs@acme.test"],
+                "skills": ["Python", "FastAPI"],
+                "description": "Build FastAPI services with Python and PostgreSQL.",
+                "content_hash": "hash-enriched",
+            },
+        )
+        conn.commit()
+
+        # Subsequent list-only sync has empty description again; enriched copy must survive.
+        db.bulk_upsert_jobs(
+            conn,
+            sid,
+            [
+                {
+                    "id": "smartrecruiters:acme:1",
+                    "platform": "smartrecruiters",
+                    "company": "Acme",
+                    "title": "Python Engineer",
+                    "location": "",
+                    "work_mode": "Unspecified",
+                    "apply_url": "https://jobs.smartrecruiters.com/acme/1",
+                    "description": "",
+                    "content_hash": "hash-empty",
+                }
+            ],
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", ("smartrecruiters:acme:1",)).fetchone()
+        assert row["description"] == "Build FastAPI services with Python and PostgreSQL."
+        assert row["location"] == "Remote, US"
+        assert row["work_mode"] == "Remote"
+        assert row["salary"] == "$140k"
+        assert "FastAPI" in row["skills_json"]
+    finally:
+        conn.close()

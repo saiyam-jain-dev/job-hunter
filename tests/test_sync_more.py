@@ -187,3 +187,82 @@ def test_sync_single_source_concurrent_second_already_running(
         assert first["source_id"] == source_id
 
     asyncio.run(scenario())
+
+
+def test_enrich_missing_jobs_updates_success_and_marks_empty(reset_sync, isolated_db, monkeypatch):
+    conn = isolated_db.get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO sources (platform, slug, name, board_url, enabled) VALUES ('teamtailor', 'acme', 'Acme', 'https://acme.teamtailor.com', 1)"
+        )
+        sid = cur.lastrowid
+        isolated_db.bulk_upsert_jobs(
+            conn,
+            sid,
+            [
+                {
+                    "id": "teamtailor:acme:1",
+                    "platform": "teamtailor",
+                    "company": "Acme",
+                    "title": "Backend Engineer",
+                    "location": "",
+                    "work_mode": "Unspecified",
+                    "apply_url": "https://acme.teamtailor.com/jobs/1",
+                    "description": "",
+                    "content_hash": "h1",
+                },
+                {
+                    "id": "teamtailor:acme:2",
+                    "platform": "teamtailor",
+                    "company": "Acme",
+                    "title": "Broken Posting",
+                    "location": "",
+                    "work_mode": "Unspecified",
+                    "apply_url": "https://acme.teamtailor.com/jobs/2",
+                    "description": "",
+                    "content_hash": "h2",
+                },
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    async def fake_enrich(_client, job_row):
+        if job_row["id"] == "teamtailor:acme:1":
+            return {
+                "title": "Backend Engineer",
+                "company": "Acme",
+                "location": "Berlin, Germany",
+                "work_mode": "Hybrid",
+                "job_type": "Full-time",
+                "department": "Engineering",
+                "salary": "",
+                "experience": "",
+                "hr_emails": [],
+                "skills": ["Python"],
+                "description": "Python and SQLite engineering role.",
+                "content_hash": "h1-enriched",
+            }
+        return None
+
+    monkeypatch.setattr(sync_engine, "enrich_job_detail", fake_enrich)
+
+    first = asyncio.run(sync_engine.enrich_missing_jobs(limit=10, concurrency=2))
+    assert first == {"attempted": 2, "enriched": 1}
+
+    # Second pass must not retry either row (job 1 has description; job 2 was stamped detail_checked_at).
+    second = asyncio.run(sync_engine.enrich_missing_jobs(limit=10, concurrency=2))
+    assert second == {"attempted": 0, "enriched": 0}
+
+    conn = isolated_db.get_conn()
+    try:
+        r1 = conn.execute("SELECT location, description, detail_checked_at FROM jobs WHERE id = 'teamtailor:acme:1'").fetchone()
+        r2 = conn.execute("SELECT description, detail_checked_at FROM jobs WHERE id = 'teamtailor:acme:2'").fetchone()
+        assert r1["location"] == "Berlin, Germany"
+        assert "SQLite" in r1["description"]
+        assert r1["detail_checked_at"] is not None
+        assert r2["description"] == ""
+        assert r2["detail_checked_at"] is not None
+    finally:
+        conn.close()

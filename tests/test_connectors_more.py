@@ -6,7 +6,15 @@ import json
 import httpx
 import pytest
 
-from connectors import fetch_cutshort, fetch_freshersworld, fetch_instahyre, fetch_internshala, fetch_personio, fetch_workday
+from connectors import (
+    enrich_job_detail,
+    fetch_cutshort,
+    fetch_freshersworld,
+    fetch_instahyre,
+    fetch_internshala,
+    fetch_personio,
+    fetch_workday,
+)
 
 
 def _source(board_url: str) -> dict:
@@ -284,3 +292,105 @@ def test_fetch_workday_robots_404_is_gone():
     result = _run_workday(handler, source)
 
     assert result == {"status": "gone"}
+
+
+def test_enrich_job_detail_bamboohr_json_api(monkeypatch):
+    import connectors
+
+    monkeypatch.setattr(connectors, "_hostname_resolves_private", lambda _h: False)
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if str(request.url).endswith("/careers/26/detail"):
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "jobOpening": {
+                            "jobOpeningName": "Backend Engineer",
+                            "description": "<p>Build Python and FastAPI microservices for our platform.</p>",
+                            "location": {"city": "Manchester", "state": "Greater Manchester", "addressCountry": "United Kingdom"},
+                            "departmentLabel": "Engineering",
+                            "employmentType": "Full-Time",
+                            "compensation": "$120k - $150k",
+                            "minimumExperience": "3+ years",
+                            "locationType": "remote",
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async def go():
+        async with _mock_client(handler) as client:
+            return await enrich_job_detail(
+                client,
+                {
+                    "platform": "bamboohr",
+                    "title": "Backend Engineer",
+                    "company": "Acme",
+                    "apply_url": "https://acme.bamboohr.com/careers/26",
+                    "skills_json": "[]",
+                },
+            )
+
+    enriched = asyncio.run(go())
+    assert seen_urls == ["https://acme.bamboohr.com/careers/26/detail"]
+    assert enriched is not None
+    assert "FastAPI microservices" in enriched["description"]
+    assert enriched["location"] == "Manchester, Greater Manchester, United Kingdom"
+    assert enriched["work_mode"] == "Remote"
+    assert enriched["department"] == "Engineering"
+    assert enriched["salary"] == "$120k - $150k"
+    assert "Python" in enriched["skills"]
+
+
+def test_enrich_job_detail_oraclecloud_json_api(monkeypatch):
+    import connectors
+
+    monkeypatch.setattr(connectors, "_hostname_resolves_private", lambda _h: False)
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if "recruitingCEJobRequisitionDetails" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "Title": "Cloud Architect",
+                            "PrimaryLocation": "Austin, TX, United States",
+                            "Category": "Architecture",
+                            "JobSchedule": "Full time",
+                            "WorkplaceTypeCode": "ORA_HYBRID",
+                            "ExternalContactEmail": "talent@acme.example",
+                            "ExternalDescriptionStr": "<p>Design AWS and Kubernetes systems at scale.</p>",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async def go():
+        async with _mock_client(handler) as client:
+            return await enrich_job_detail(
+                client,
+                {
+                    "platform": "oraclecloud",
+                    "title": "Cloud Architect",
+                    "company": "Acme",
+                    "apply_url": "https://acme.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/43252",
+                    "skills_json": "[]",
+                },
+            )
+
+    enriched = asyncio.run(go())
+    assert len(seen_urls) == 1
+    assert "recruitingCEJobRequisitionDetails" in seen_urls[0]
+    assert enriched is not None
+    assert "AWS and Kubernetes" in enriched["description"]
+    assert enriched["location"] == "Austin, TX, United States"
+    assert enriched["department"] == "Architecture"
+    assert enriched["hr_emails"] == ["talent@acme.example"]

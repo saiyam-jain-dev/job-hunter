@@ -1147,75 +1147,7 @@ async def _maybe_enrich_job(job_id: str, row_dict: dict[str, Any]) -> dict[str, 
     conn = None
     try:
         conn = get_conn()
-        hr_json = json.dumps(enriched["hr_emails"])
-        skills_json = json.dumps(enriched["skills"])
-        has_hr = 1 if enriched["hr_emails"] else 0
-        # Keep the precomputed experience columns in sync with the enriched
-        # text: parse the experience snippet first, then the description;
-        # -1/-1 marks processed-but-unparseable (see db.py contract).
-        exp_parsed = parse_experience_years(enriched.get("experience"))
-        if exp_parsed is None:
-            exp_parsed = parse_experience_years(extract_experience(enriched.get("description") or ""))
-        exp_min_years, exp_max_years = exp_parsed if exp_parsed is not None else (-1, -1)
-        conn.execute(
-            """
-            UPDATE jobs
-            SET title = ?, company = ?, location = ?, work_mode = ?, job_type = ?,
-                department = ?, salary = ?, experience = ?, hr_emails = ?,
-                has_hr_email = ?, skills_json = ?, description = ?, content_hash = ?,
-                exp_min_years = ?, exp_max_years = ?
-            WHERE id = ?
-            """,
-            (
-                enriched["title"],
-                enriched["company"],
-                enriched["location"],
-                enriched["work_mode"],
-                enriched["job_type"],
-                enriched["department"],
-                enriched["salary"],
-                enriched["experience"],
-                hr_json,
-                has_hr,
-                skills_json,
-                enriched["description"],
-                enriched["content_hash"],
-                exp_min_years,
-                exp_max_years,
-                job_id,
-            ),
-        )
-        conn.execute("DELETE FROM jobs_fts WHERE job_id = ?", (job_id,))
-        conn.execute("DELETE FROM jobs_meta_fts WHERE job_id = ?", (job_id,))
-        conn.execute(
-            """
-            INSERT INTO jobs_fts (job_id, title, company, location, department, skills_text, description)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job_id,
-                enriched["title"],
-                enriched["company"],
-                enriched["location"],
-                enriched["department"],
-                " ".join(enriched["skills"]),
-                enriched["description"],
-            ),
-        )
-        conn.execute(
-            """
-            INSERT INTO jobs_meta_fts (job_id, title, company, location, department, skills_text)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job_id,
-                enriched["title"],
-                enriched["company"],
-                enriched["location"],
-                enriched["department"],
-                " ".join(enriched["skills"]),
-            ),
-        )
+        _db.apply_enriched_job(conn, job_id, enriched)
         conn.commit()
         updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if updated:

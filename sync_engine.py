@@ -15,12 +15,14 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from connectors import fetch_source
+from connectors import enrich_job_detail, fetch_source
 from db import (
+    apply_enriched_job,
     bulk_upsert_jobs,
     close_missing_jobs,
     get_conn,
     get_due_sources,
+    mark_detail_checked,
     update_source_after_fetch,
     utc_iso,
 )
@@ -258,6 +260,110 @@ async def stop_sync() -> None:
             await _SYNC_TASK
 
 
+def get_enrich_limit(mode: str = "fast") -> int:
+    """Jobs to backfill descriptions/locations for per sync (0 disables)."""
+    default = 40 if mode == "fast" else 150
+    raw = os.environ.get("JH_ENRICH_LIMIT", "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def get_enrich_concurrency() -> int:
+    raw = os.environ.get("JH_ENRICH_CONCURRENCY", "").strip()
+    if not raw:
+        return 4
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 4
+
+
+def _load_jobs_to_enrich(limit: int) -> list[dict[str, Any]]:
+    if limit <= 0:
+        return []
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, platform, company, title, location, work_mode, job_type,
+                   department, salary, experience, apply_url, skills_json
+            FROM jobs
+            WHERE is_active = 1
+              AND COALESCE(TRIM(description), '') = ''
+              AND detail_checked_at IS NULL
+              AND apply_url LIKE 'http%'
+            ORDER BY posted_at DESC, fetched_at DESC, id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _save_enrichment_batch(
+    enriched_pairs: list[tuple[str, dict[str, Any]]], failed_ids: list[str]
+) -> int:
+    if not enriched_pairs and not failed_ids:
+        return 0
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        now = utc_iso()
+        for job_id, enriched in enriched_pairs:
+            apply_enriched_job(conn, job_id, enriched, checked_at=now)
+        mark_detail_checked(conn, failed_ids, checked_at=now)
+        conn.commit()
+        return len(enriched_pairs)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+async def enrich_missing_jobs(
+    limit: int | None = None, concurrency: int | None = None
+) -> dict[str, int]:
+    """Backfill descriptions/locations for list-only jobs in small, VM-safe batches."""
+    batch_limit = get_enrich_limit("fast") if limit is None else max(0, limit)
+    if batch_limit <= 0:
+        return {"attempted": 0, "enriched": 0}
+    rows = await asyncio.to_thread(_load_jobs_to_enrich, batch_limit)
+    if not rows:
+        return {"attempted": 0, "enriched": 0}
+
+    max_workers = get_enrich_concurrency() if concurrency is None else max(1, concurrency)
+    sem = asyncio.Semaphore(max_workers)
+    enriched_pairs: list[tuple[str, dict[str, Any]]] = []
+    failed_ids: list[str] = []
+
+    async def _one(client: httpx.AsyncClient, row: dict[str, Any]) -> None:
+        async with sem:
+            try:
+                res = await enrich_job_detail(client, row)
+            except Exception:
+                res = None
+        if res:
+            enriched_pairs.append((row["id"], res))
+        else:
+            failed_ids.append(row["id"])
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(6.0, connect=3.0),
+        limits=httpx.Limits(max_connections=max_workers * 2, max_keepalive_connections=max_workers),
+    ) as client:
+        await asyncio.gather(*(_one(client, r) for r in rows))
+
+    saved = await asyncio.to_thread(_save_enrichment_batch, enriched_pairs, failed_ids)
+    return {"attempted": len(rows), "enriched": saved}
+
+
 async def run_sync(mode: str = "fast", limit: int | None = None) -> dict[str, Any]:
     """Run a concurrent sync batch with conditional HTTP caching & batched SQLite commits."""
     if _SYNC_LOCK.locked():
@@ -339,13 +445,25 @@ async def run_sync(mode: str = "fast", limit: int | None = None) -> dict[str, An
                                 task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
 
+            jobs_enriched = 0
+            enrich_limit = get_enrich_limit(mode)
+            if enrich_limit > 0 and not (errors and errors == checked):
+                try:
+                    enrich_res = await enrich_missing_jobs(limit=enrich_limit)
+                    jobs_enriched = enrich_res["enriched"]
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Background job detail enrichment failed")
+
             if errors and errors == checked:
                 summary = _progress("error", "Career boards could not be checked. Try again.")
-            elif not sources:
+            elif not sources and not jobs_enriched:
                 summary = _progress("done", "No career boards are due to be checked.")
             else:
+                extra = f", {jobs_enriched} details enriched" if jobs_enriched else ""
                 summary = _progress(
-                    "done", f"{checked} boards checked, {jobs_upserted} jobs updated, {jobs_closed} closed."
+                    "done", f"{checked} boards checked, {jobs_upserted} jobs updated, {jobs_closed} closed{extra}."
                 )
         except asyncio.CancelledError:
             summary = _progress("cancelled", "Career board update stopped.")

@@ -289,7 +289,12 @@ def init_db() -> None:
         conn.commit()
         _ensure_column(conn, "jobs", "exp_min_years", "INTEGER")
         _ensure_column(conn, "jobs", "exp_max_years", "INTEGER")
+        _ensure_column(conn, "jobs", "detail_checked_at", "TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_exp ON jobs(exp_min_years, exp_max_years)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_enrich_pending ON jobs(is_active, detail_checked_at, posted_at DESC) "
+            "WHERE is_active = 1 AND description = '' AND detail_checked_at IS NULL"
+        )
         _backfill_experience_columns(conn)
         if conn.execute("SELECT 1 FROM jobs WHERE is_active = 1 LIMIT 1").fetchone() and not conn.execute("SELECT 1 FROM jobs_meta_fts LIMIT 1").fetchone():
             conn.execute(
@@ -500,8 +505,9 @@ def bulk_upsert_jobs(conn: sqlite3.Connection, source_id: int, jobs: list[dict[s
         chunk = ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
         for row in conn.execute(
-            f"SELECT id, content_hash, department, skills_json, posted_at, is_active "
-            f"FROM jobs WHERE id IN ({placeholders})", chunk
+            f"SELECT id, title, company, location, work_mode, job_type, department, "
+            f"salary, experience, hr_emails, skills_json, description, content_hash, "
+            f"posted_at, is_active FROM jobs WHERE id IN ({placeholders})", chunk
         ):
             existing[row["id"]] = row
 
@@ -516,12 +522,40 @@ def bulk_upsert_jobs(conn: sqlite3.Connection, source_id: int, jobs: list[dict[s
         chash = j["content_hash"]
         hr_emails = j.get("hr_emails") or []
         skills = j.get("skills") or []
-        department = j.get("department", "")
-        skills_json = json.dumps(skills)
-        previous = existing.get(jid)
-        posted_at = j.get("posted_at") or (previous["posted_at"] if previous else "") or now
+        location = j.get("location", "") or ""
+        work_mode = j.get("work_mode", "Unspecified") or "Unspecified"
+        job_type = j.get("job_type", "") or ""
+        department = j.get("department", "") or ""
+        salary = j.get("salary", "") or ""
+        posted_at = j.get("posted_at")
         experience = j.get("experience", "") or ""
         description = j.get("description", "") or ""
+        previous = existing.get(jid)
+        # Preserve already-enriched details when a list-only board re-syncs
+        # with an empty description so background/on-demand enrichment sticks.
+        if previous is not None and not description and (previous["description"] or "").strip():
+            description = previous["description"]
+            location = location or (previous["location"] or "")
+            if work_mode == "Unspecified" and previous["work_mode"]:
+                work_mode = previous["work_mode"]
+            job_type = job_type or (previous["job_type"] or "")
+            department = department or (previous["department"] or "")
+            salary = salary or (previous["salary"] or "")
+            experience = experience or (previous["experience"] or "")
+            if not hr_emails and previous["hr_emails"]:
+                try:
+                    hr_emails = json.loads(previous["hr_emails"])
+                except ValueError:
+                    hr_emails = []
+            if not skills and previous["skills_json"]:
+                try:
+                    skills = json.loads(previous["skills_json"])
+                except ValueError:
+                    skills = []
+            if previous["title"] == j["title"] and previous["company"] == j["company"]:
+                chash = previous["content_hash"]
+        posted_at = posted_at or (previous["posted_at"] if previous else "") or now
+        skills_json = json.dumps(skills)
         exp_min_years, exp_max_years = _experience_years(experience, description)
         reindex = (
             previous is None
@@ -542,11 +576,11 @@ def bulk_upsert_jobs(conn: sqlite3.Connection, source_id: int, jobs: list[dict[s
                 j["platform"],
                 j["company"],
                 j["title"],
-                j.get("location", ""),
-                j.get("work_mode", "Unspecified"),
-                j.get("job_type", ""),
+                location,
+                work_mode,
+                job_type,
                 department,
-                j.get("salary", ""),
+                salary,
                 experience,
                 exp_min_years,
                 exp_max_years,
@@ -568,10 +602,10 @@ def bulk_upsert_jobs(conn: sqlite3.Connection, source_id: int, jobs: list[dict[s
                     jid,
                     j["title"],
                     j["company"],
-                    j.get("location", ""),
+                    location,
                     department,
                     " ".join(skills),
-                    j.get("description", ""),
+                    description,
                 )
             )
 
@@ -814,3 +848,96 @@ def get_due_sources(conn: sqlite3.Connection, limit: int = 120, include_bulk: bo
                     break
 
     return [dict(r) for r in rows]
+
+
+def apply_enriched_job(
+    conn: sqlite3.Connection,
+    job_id: str,
+    enriched: dict[str, Any],
+    *,
+    checked_at: str | None = None,
+) -> None:
+    """Persist an enriched job payload and refresh its FTS5 indexes (caller commits)."""
+    hr_emails = enriched.get("hr_emails") or []
+    skills = enriched.get("skills") or []
+    exp_min_years, exp_max_years = _experience_years(
+        enriched.get("experience"), enriched.get("description") or ""
+    )
+    now = checked_at or utc_iso()
+    conn.execute(
+        """
+        UPDATE jobs
+        SET title = ?, company = ?, location = ?, work_mode = ?, job_type = ?,
+            department = ?, salary = ?, experience = ?, hr_emails = ?,
+            has_hr_email = ?, skills_json = ?, description = ?, content_hash = ?,
+            exp_min_years = ?, exp_max_years = ?, detail_checked_at = ?
+        WHERE id = ?
+        """,
+        (
+            enriched["title"],
+            enriched["company"],
+            enriched["location"],
+            enriched["work_mode"],
+            enriched["job_type"],
+            enriched["department"],
+            enriched["salary"],
+            enriched["experience"],
+            json.dumps(hr_emails),
+            1 if hr_emails else 0,
+            json.dumps(skills),
+            enriched["description"],
+            enriched["content_hash"],
+            exp_min_years,
+            exp_max_years,
+            now,
+            job_id,
+        ),
+    )
+    conn.execute("DELETE FROM jobs_fts WHERE job_id = ?", (job_id,))
+    conn.execute("DELETE FROM jobs_meta_fts WHERE job_id = ?", (job_id,))
+    skills_text = " ".join(skills)
+    conn.execute(
+        """
+        INSERT INTO jobs_fts (job_id, title, company, location, department, skills_text, description)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            job_id,
+            enriched["title"],
+            enriched["company"],
+            enriched["location"],
+            enriched["department"],
+            skills_text,
+            enriched["description"],
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO jobs_meta_fts (job_id, title, company, location, department, skills_text)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            job_id,
+            enriched["title"],
+            enriched["company"],
+            enriched["location"],
+            enriched["department"],
+            skills_text,
+        ),
+    )
+
+
+def mark_detail_checked(
+    conn: sqlite3.Connection, job_ids: list[str], *, checked_at: str | None = None
+) -> None:
+    """Stamp detail_checked_at on jobs whose detail page lacked a description."""
+    if not job_ids:
+        return
+    now = checked_at or utc_iso()
+    for start in range(0, len(job_ids), 400):
+        chunk = job_ids[start : start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        conn.execute(
+            f"UPDATE jobs SET detail_checked_at = ? WHERE id IN ({placeholders})",
+            [now, *chunk],
+        )

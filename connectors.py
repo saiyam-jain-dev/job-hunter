@@ -2320,6 +2320,127 @@ async def _fetch_public_html(
     return None
 
 
+_BAMBOOHR_DETAIL_RE = re.compile(r"/careers/(\d+)(?:[/?#]|$)")
+_ORACLECLOUD_DETAIL_RE = re.compile(r"/sites/([^/]+)/job/(\d+)(?:[/?#]|$)")
+
+
+async def _fetch_public_json(
+    client: httpx.AsyncClient, url: str
+) -> dict[str, Any] | None:
+    """Fetch JSON from a public HTTPS detail endpoint (reusing SSRF guards)."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip, deflate",
+    }
+    res = await _fetch_public_html(client, url, headers)
+    if res is None or res.status_code >= 400:
+        return None
+    try:
+        data = res.json()
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def _enrich_bamboohr(
+    client: httpx.AsyncClient, job_row: dict[str, Any], apply_url: str
+) -> dict[str, Any] | None:
+    parsed_url = urlparse(apply_url)
+    host = (parsed_url.hostname or "").lower()
+    m = _BAMBOOHR_DETAIL_RE.search(parsed_url.path)
+    if not host or not m:
+        return None
+    detail_url = f"https://{host}/careers/{m.group(1)}/detail"
+    data = await _fetch_public_json(client, detail_url)
+    if not data:
+        return None
+    result = data.get("result") or {}
+    jo = result.get("jobOpening") if isinstance(result, dict) else None
+    if not isinstance(jo, dict):
+        jo = result if isinstance(result, dict) else {}
+    raw_desc = str(jo.get("description") or "")
+    if not raw_desc.strip():
+        return None
+    loc_obj = jo.get("location") or jo.get("atsLocation") or {}
+    loc = ""
+    if isinstance(loc_obj, dict):
+        loc = ", ".join(
+            str(x).strip()
+            for x in (
+                loc_obj.get("city"),
+                loc_obj.get("state") or loc_obj.get("province"),
+                loc_obj.get("addressCountry") or loc_obj.get("country"),
+            )
+            if x
+        )
+    loc_type = str(jo.get("locationType") or "").strip().lower()
+    is_remote = True if (jo.get("isRemote") or loc_type == "remote") else None
+    return await asyncio.to_thread(
+        _finalize_enriched_job,
+        job_row,
+        apply_url,
+        raw_description=raw_desc,
+        title=_clean_job_title(str(jo.get("jobOpeningName") or job_row.get("title") or "")),
+        company=(job_row.get("company") or "").strip(),
+        location=loc or (job_row.get("location") or "").strip(),
+        job_type=str(jo.get("employmentType") or jo.get("employmentStatusLabel") or job_row.get("job_type") or "").strip(),
+        department=str(jo.get("departmentLabel") or job_row.get("department") or "").strip(),
+        salary_hint=str(jo.get("compensation") or "").strip(),
+        experience_hint=str(jo.get("minimumExperience") or "").strip(),
+        is_remote=is_remote,
+    )
+
+
+async def _enrich_oraclecloud(
+    client: httpx.AsyncClient, job_row: dict[str, Any], apply_url: str
+) -> dict[str, Any] | None:
+    parsed_url = urlparse(apply_url)
+    host = (parsed_url.hostname or "").lower()
+    m = _ORACLECLOUD_DETAIL_RE.search(parsed_url.path)
+    if not host or not m:
+        return None
+    site, jid = m.group(1), m.group(2)
+    detail_url = (
+        f"https://{host}/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
+        f'?expand=all&onlyData=true&finder=ById;Id="{jid}",siteNumber="{site}"'
+    )
+    data = await _fetch_public_json(client, detail_url)
+    if not data:
+        return None
+    items = data.get("items") or []
+    it = items[0] if items and isinstance(items[0], dict) else None
+    if not it:
+        return None
+    parts = [
+        str(it.get(k) or "").strip()
+        for k in ("ExternalDescriptionStr", "ExternalResponsibilitiesStr", "ExternalQualificationsStr")
+        if str(it.get(k) or "").strip()
+    ]
+    if not parts and str(it.get("CorporateDescriptionStr") or "").strip():
+        parts = [str(it.get("CorporateDescriptionStr")).strip()]
+    raw_desc = "\n".join(parts)
+    if not raw_desc.strip():
+        return None
+    loc = str(it.get("PrimaryLocation") or job_row.get("location") or "").strip()
+    wp = str(it.get("WorkplaceTypeCode") or "").strip().upper()
+    is_remote = True if "REMOTE" in wp else None
+    contact_email = str(it.get("ExternalContactEmail") or "").strip()
+    return await asyncio.to_thread(
+        _finalize_enriched_job,
+        job_row,
+        apply_url,
+        raw_description=raw_desc,
+        title=_clean_job_title(str(it.get("Title") or job_row.get("title") or "")),
+        company=(job_row.get("company") or "").strip(),
+        location=loc,
+        job_type=str(it.get("JobSchedule") or it.get("ContractType") or it.get("JobType") or job_row.get("job_type") or "").strip(),
+        department=str(it.get("Category") or it.get("JobFamily") or job_row.get("department") or "").strip(),
+        is_remote=is_remote,
+        extra_hr_text=contact_email,
+    )
+
+
 async def enrich_job_detail(
     client: httpx.AsyncClient,
     job_row: dict[str, Any],
@@ -2331,6 +2452,16 @@ async def enrich_job_detail(
     host = (urlparse(apply_url).hostname or "").lower()
     if host in ("localhost", "127.0.0.1") or host.endswith(".example.com") or host == "example.com":
         return None
+
+    platform = (job_row.get("platform") or "").strip().lower()
+    if platform == "bamboohr" or (host.endswith(".bamboohr.com") and _BAMBOOHR_DETAIL_RE.search(apply_url)):
+        enriched = await _enrich_bamboohr(client, job_row, apply_url)
+        if enriched:
+            return enriched
+    if platform == "oraclecloud" or _ORACLECLOUD_DETAIL_RE.search(apply_url):
+        enriched = await _enrich_oraclecloud(client, job_row, apply_url)
+        if enriched:
+            return enriched
 
     headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml", "Accept-Encoding": "gzip, deflate"}
     res = await _fetch_public_html(client, apply_url, headers)
@@ -2446,6 +2577,37 @@ def _build_enriched_job_detail(page_html: str, job_row: dict[str, Any], apply_ur
                     raw_description = str(node)
                     break
 
+    return _finalize_enriched_job(
+        job_row,
+        apply_url,
+        raw_description=raw_description,
+        title=title,
+        company=company,
+        location=location,
+        job_type=job_type,
+        department=department,
+        salary_hint=salary_hint,
+        is_remote=is_remote,
+        extra_hr_text=page_html,
+    )
+
+
+def _finalize_enriched_job(
+    job_row: dict[str, Any],
+    apply_url: str,
+    *,
+    raw_description: str,
+    title: str,
+    company: str,
+    location: str,
+    job_type: str,
+    department: str,
+    salary_hint: str = "",
+    experience_hint: str = "",
+    is_remote: bool | None = None,
+    extra_hr_text: str = "",
+) -> dict[str, Any] | None:
+    """Shared HTML-strip, boilerplate-clean, and metadata-extract tail."""
     desc = strip_html(raw_description)
     # Strip leftover iCIMS footer/share boilerplate lines if present.
     if desc:
@@ -2463,10 +2625,10 @@ def _build_enriched_job_detail(page_html: str, job_row: dict[str, Any], apply_ur
     if not desc or desc.casefold() in _PLACEHOLDER_VALUES:
         return None
 
-    hr_emails = extract_hr_emails(page_html, desc)
+    hr_emails = extract_hr_emails(extra_hr_text, desc)
     work_mode = infer_work_mode(location, title, desc, is_remote=is_remote)
     salary = (job_row.get("salary") or "").strip() or salary_hint or extract_salary(desc)
-    experience = (job_row.get("experience") or "").strip() or extract_experience(desc)
+    experience = (job_row.get("experience") or "").strip() or experience_hint or extract_experience(desc)
     existing_skills = json.loads(job_row.get("skills_json") or "[]") if isinstance(job_row.get("skills_json"), str) else []
     skills = extract_skills(f"{title}\n{desc}", extra_tags=existing_skills)
     chash = compute_content_hash(
