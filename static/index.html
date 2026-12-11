@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="JobHunter — browse openings from company career sites and job boards, save roles, track applications, and tailor your resume.">
+  <meta name="theme-color" content="#f6f4ef">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'">
+  <title>Job board | JobHunter</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231c1b17'/%3E%3Ctext x='32' y='44' font-family='Georgia,serif' font-size='36' fill='%23f6f4ef' text-anchor='middle'%3EJ%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Inter:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script defer src="/static/resume.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <aside class="sidebar" aria-label="Workspace">
+    <a href="#jobs" class="brand" aria-label="JobHunter home">
+      <span class="brand-mark" data-icon="brand" aria-hidden="true"></span>
+      <span>JobHunter</span>
+    </a>
+    <nav class="main-nav" aria-label="Main navigation">
+      <a href="#jobs" data-tab="jobs" aria-current="page"><span data-icon="jobs" aria-hidden="true"></span>Job board</a>
+      <a href="#saved" data-tab="saved"><span data-icon="bookmark" aria-hidden="true"></span>Saved jobs<span id="nav-saved-count" class="nav-count hidden"></span></a>
+      <a href="#applications" data-tab="applications"><span data-icon="applications" aria-hidden="true"></span>Applications<span id="nav-applications-count" class="nav-count hidden"></span></a>
+      <a href="#alerts" data-tab="alerts"><span data-icon="bell" aria-hidden="true"></span>Alerts<span id="nav-alert-count" class="nav-count hidden"></span></a>
+      <a href="#sources" data-tab="sources"><span data-icon="sources" aria-hidden="true"></span>Career sites</a>
+      <a href="#resume" data-tab="resume"><span data-icon="resume" aria-hidden="true"></span>My resume</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="feed-status"><span id="feed-dot" class="status-dot" aria-hidden="true"></span><span id="feed-label">Feed status</span></div>
+      <div id="feed-time" class="feed-time">Checking for updates</div>
+    </div>
+  </aside>
+
+  <main id="main" class="workspace" tabindex="-1">
+    <div class="workspace-inner">
+      <header class="page-header">
+        <div>
+          <h1 id="page-title">Job board</h1>
+          <p id="page-description">Browse openings from company career sites and job boards.</p>
+        </div>
+        <div class="page-actions">
+          <button id="btn-account" type="button" class="btn"><span data-icon="user" aria-hidden="true"></span><span id="account-label">Sign in</span></button>
+          <button id="btn-add-modal" type="button" class="btn"><span data-icon="plus" aria-hidden="true"></span><span id="add-label">Add posting</span></button>
+          <button id="btn-fast-sync" type="button" class="btn btn-primary"><span id="sync-icon" data-icon="refresh" aria-hidden="true"></span><span id="sync-button-label">Refresh feed</span></button>
+        </div>
+      </header>
+
+      <div id="sync-banner" class="sync-banner hidden" role="status">
+        <strong id="sync-status-title">Refreshing feed</strong>
+        <progress id="sync-progress" hidden></progress>
+        <span id="sync-status-msg" class="muted"></span>
+      </div>
+
+      <section id="tab-jobs" aria-labelledby="page-title">
+        <div id="board-summary" class="board-summary" aria-label="Feed overview">
+          <div><span class="summary-icon" data-icon="jobs" aria-hidden="true"></span><div><strong id="stat-jobs">…</strong><span>Open roles</span></div></div>
+          <div><span class="summary-icon" data-icon="sources" aria-hidden="true"></span><div><strong id="stat-sources">…</strong><span>Career sites synced</span></div></div>
+          <div><span class="summary-icon" data-icon="mail" aria-hidden="true"></span><div><strong id="stat-hr">…</strong><span>Roles with a contact email</span></div></div>
+        </div>
+
+        <div class="results-panel">
+          <form id="job-search" class="search-toolbar" role="search">
+            <div class="search-input-wrap">
+              <span data-icon="search" aria-hidden="true"></span>
+              <input id="filter-q" type="search" placeholder="Search roles, companies, or skills" aria-label="Search jobs" autocomplete="off">
+              <button id="btn-search-jobs" type="submit" class="visually-hidden">Search jobs</button>
+            </div>
+            <button id="btn-ai-search" type="button" class="btn btn-sm" aria-pressed="false" title="Expand search terms and rank by resume match when available">Smart search</button>
+          </form>
+          <div class="filters">
+            <div class="mode-filter" role="group" aria-label="Work arrangement" id="mode-segmented">
+              <button type="button" class="active" data-mode="" aria-pressed="true">All roles</button>
+              <button type="button" data-mode="Remote" aria-pressed="false">Remote</button>
+              <button type="button" data-mode="Hybrid" aria-pressed="false">Hybrid</button>
+              <button type="button" data-mode="On-site" aria-pressed="false">On-site</button>
+            </div>
+            <div class="secondary-filters">
+              <label class="checkbox"><input id="filter-hr" type="checkbox"> Contact email</label>
+              <select id="filter-platform" class="select filter-select" aria-label="Job source">
+                <option value="">All sources</option>
+              </select>
+              <button id="btn-reset-filters" type="button" class="text-btn hidden">Clear filters</button>
+            </div>
+          </div>
+          <p id="smart-plan" class="smart-plan hidden"></p>
+          <div class="results-bar">
+            <strong id="jobs-meta" aria-live="polite">Loading roles…</strong>
+            <label class="sort-control"><span>Sort by</span>
+              <select id="filter-sort" class="select" aria-label="Sort roles">
+                <option value="newest">Newest</option>
+                <option value="match" disabled>Resume match</option>
+              </select>
+            </label>
+          </div>
+          <div class="job-table-head" aria-hidden="true"><span>Role</span><span>Location</span><span>Posted</span><span></span></div>
+          <div id="jobs-grid" class="jobs-list" aria-label="Jobs" aria-busy="true"></div>
+          <div id="jobs-pagination" class="list-footer hidden"><span id="jobs-shown" class="muted"></span><button id="btn-load-more" type="button" class="btn btn-sm">Load more jobs</button></div>
+        </div>
+      </section>
+
+      <section id="tab-sources" class="hidden" aria-labelledby="page-title">
+        <div class="results-panel">
+          <form id="source-search" class="search-toolbar" role="search">
+            <div class="search-input-wrap"><span data-icon="search" aria-hidden="true"></span><input id="source-q" type="search" placeholder="Search by company or career site" aria-label="Search career sites" autocomplete="off"></div>
+            <button class="visually-hidden" type="submit">Search sites</button>
+            <select id="source-platform" class="select" aria-label="Career site platform"><option value="">All platforms</option></select>
+            <label class="checkbox"><input id="source-only-synced" type="checkbox"> Synced only</label>
+          </form>
+          <div class="results-bar"><strong id="sources-meta" aria-live="polite">Loading sites…</strong><button id="btn-deep-sync" type="button" class="btn btn-sm" title="Refresh a larger batch of due career sites">Refresh more sites</button></div>
+          <div class="table-wrap" id="sources-table-wrap" tabindex="0" aria-label="Career site results">
+            <table class="sources-table">
+              <thead><tr><th scope="col">Career site</th><th scope="col">Platform</th><th scope="col">Status</th><th scope="col">Jobs</th><th scope="col"><span class="visually-hidden">Action</span></th></tr></thead>
+              <tbody id="sources-tbody"></tbody>
+            </table>
+          </div>
+          <div id="sources-empty"></div>
+          <div id="sources-pagination" class="list-footer hidden"><span id="sources-shown" class="muted"></span><button id="btn-more-sources" type="button" class="btn btn-sm">Load more sites</button></div>
+        </div>
+      </section>
+
+      <section id="tab-resume" class="hidden" aria-labelledby="page-title">
+        <div class="resume-layout">
+          <div class="stack">
+            <section class="panel">
+              <h2>Base resume</h2>
+              <p class="muted">Add your resume to see skill matches and create application drafts from job details.</p>
+              <label class="field resume-provider" for="resume-provider"><span>Parse resume with</span><select id="resume-provider" class="select"><option value="local">On this device</option><option value="auto">Automatic provider</option></select></label>
+              <p id="resume-status" class="hidden" role="status"></p>
+              <button type="button" id="resume-dropzone" class="dropzone"><span data-icon="upload" aria-hidden="true"></span><strong id="dropzone-label">Choose a file or drop it here</strong><span class="muted">PDF, DOCX, TXT, or Markdown</span></button>
+              <input id="resume-file" type="file" accept=".pdf,.docx,.txt,.md" hidden>
+              <div class="form-actions"><button id="btn-upload-file" type="button" class="btn btn-primary">Upload resume</button></div>
+              <div class="form-section">
+                <label class="field" for="resume-paste"><span>Or paste your resume</span><textarea id="resume-paste" class="textarea" rows="6"></textarea></label>
+                <div class="form-actions"><button id="btn-upload-text" type="button" class="btn">Use pasted text</button></div>
+              </div>
+            </section>
+            <section class="panel">
+              <h2>AI providers</h2>
+              <div id="providers-list" class="provider-list"></div>
+              <details class="form-section">
+                <summary>Manage session API keys</summary>
+                <div class="provider-fields stack">
+                  <label class="field" for="key-groq"><span>Groq</span><input id="key-groq" class="input" type="password" autocomplete="off"></label>
+                  <label class="field" for="key-openrouter"><span>OpenRouter (comma-separated keys)</span><input id="key-openrouter" class="input" type="password" autocomplete="off"></label>
+                  <label class="field" for="key-gemini"><span>Gemini</span><input id="key-gemini" class="input" type="password" autocomplete="off"></label>
+                  <label class="field" for="key-openai"><span>OpenAI</span><input id="key-openai" class="input" type="password" autocomplete="off"></label>
+                  <div><button id="btn-save-keys" type="button" class="btn btn-sm">Apply keys</button></div>
+                </div>
+              </details>
+            </section>
+          </div>
+          <section class="panel resume-preview-panel">
+            <div class="panel-heading"><div><h2>Resume preview</h2><p id="resume-filename" class="muted"></p></div><div class="inline-actions"><button id="btn-edit-base" type="button" class="btn btn-sm hidden">Edit</button><button id="btn-cancel-base" type="button" class="btn btn-sm hidden">Cancel</button><button id="btn-save-base" type="button" class="btn btn-primary btn-sm hidden">Save changes</button></div></div>
+            <div id="base-resume-preview" class="cv-tray" aria-live="polite">Your resume preview will appear here.</div>
+          </section>
+        </div>
+      </section>
+
+      <section id="tab-applications" class="hidden" aria-labelledby="page-title">
+        <div class="results-panel">
+          <div class="results-bar">
+            <strong id="applications-meta" aria-live="polite">Your applications</strong>
+            <label class="sort-control"><span>Status</span>
+              <select id="application-status-filter" class="select" aria-label="Filter applications by status">
+                <option value="">All statuses</option>
+                <option value="prepared">Prepared</option>
+                <option value="applied">Applied</option>
+                <option value="interview">Interview</option>
+                <option value="offer">Offer</option>
+                <option value="rejected">Rejected</option>
+                <option value="withdrawn">Withdrawn</option>
+              </select>
+            </label>
+          </div>
+          <div id="applications-list" class="applications-list" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <section id="tab-alerts" class="hidden" aria-labelledby="page-title">
+        <div class="resume-layout">
+          <div class="stack">
+            <section class="panel">
+              <h2>Saved searches</h2>
+              <p class="muted">Save a search and JobHunter checks new roles against it whenever you open this page.</p>
+              <div id="saved-searches-list" class="saved-searches-list"></div>
+              <form id="saved-search-form" class="stack form-section">
+                <label class="field" for="ss-name"><span>Name</span><input id="ss-name" class="input" placeholder="Remote Python roles"></label>
+                <label class="field" for="ss-query"><span>Keywords</span><input id="ss-query" class="input" placeholder="python backend" autocomplete="off"></label>
+                <div class="field-pair">
+                  <label class="field" for="ss-platform"><span>Source</span><select id="ss-platform" class="select"><option value="">Any source</option></select></label>
+                  <label class="field" for="ss-work-mode"><span>Work arrangement</span><select id="ss-work-mode" class="select"><option value="">Any arrangement</option><option>Remote</option><option>Hybrid</option><option>On-site</option></select></label>
+                </div>
+                <label class="checkbox"><input id="ss-has-hr" type="checkbox"> Only roles with a contact email</label>
+                <p id="ss-msg" class="form-feedback" role="status"></p>
+                <div class="form-actions"><button type="submit" class="btn btn-primary">Save search</button></div>
+              </form>
+            </section>
+          </div>
+          <section class="panel">
+            <div class="panel-heading"><div><h2>Notifications</h2><p class="muted">Saved-search matches appear here.</p></div><button id="btn-mark-all-read" type="button" class="btn btn-sm">Mark all read</button></div>
+            <div id="notifications-list" class="notifications-list" aria-live="polite"></div>
+          </section>
+        </div>
+      </section>
+
+      <footer class="page-footer">
+        <span>Made by <a href="https://github.com/saiyam-jain-dev" target="_blank" rel="noopener noreferrer">Saiyam Jain</a></span>
+        <a href="https://github.com/saiyam-jain-dev" target="_blank" rel="noopener noreferrer">github.com/saiyam-jain-dev <span data-icon="external" aria-hidden="true"></span></a>
+      </footer>
+    </div>
+  </main>
+
+  <dialog id="job-modal" class="modal job-modal" aria-labelledby="jm-title">
+    <header class="modal-header detail-header">
+      <div><h2 id="jm-title">Job details</h2><p id="jm-sub" class="muted"></p><p id="jm-save-status" class="save-feedback" role="status"></p></div>
+      <div class="inline-actions">
+        <button id="jm-save-job" type="button" class="btn icon-btn hidden" aria-label="Save job" aria-pressed="false"></button>
+        <button id="jm-mark-applied" type="button" class="btn hidden">Mark applied</button>
+        <a id="jm-apply" target="_blank" rel="noopener noreferrer" class="btn btn-primary hidden">Apply on site <span data-icon="external" aria-hidden="true"></span></a>
+        <button id="jm-close" type="button" class="btn icon-btn" aria-label="Close job details" autofocus><span data-icon="close" aria-hidden="true"></span></button>
+      </div>
+    </header>
+    <div class="modal-body">
+      <div id="jm-status" class="empty-box" role="status">Loading job details…</div>
+      <div id="jm-content" class="job-detail-columns hidden">
+        <section class="detail-description">
+          <div id="jm-badges" class="badge-row"></div>
+          <div id="jm-hr-box" class="contact-box hidden"></div>
+          <div id="jm-match-box" class="match-box hidden"></div>
+          <h3>Job description</h3>
+          <div id="jm-desc" class="desc-pre"></div>
+        </section>
+        <section class="detail-tailor" aria-labelledby="tailor-heading">
+          <h3 id="tailor-heading">Tailor your resume</h3>
+          <div class="detail-controls inline-actions">
+            <select id="tailor-provider" class="select" aria-label="Tailoring provider">
+              <option value="local">On this device</option><option value="auto">Automatic provider</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="gemini">Gemini</option><option value="openai">OpenAI</option>
+            </select>
+            <button id="btn-tailor" type="button" class="btn btn-primary btn-sm">Create draft</button>
+            <button id="btn-tailor-fresh" type="button" class="btn btn-sm hidden">Regenerate</button>
+          </div>
+          <p id="tailor-status" class="hidden" role="status"></p>
+          <div id="tailor-empty" class="empty-box"><p id="tailor-empty-message">Create a tailored resume, cover letter, and email for this opening.</p><button id="jm-open-resume" type="button" class="btn btn-sm hidden">Go to my resume</button></div>
+          <div id="tailor-result" class="tailor-result hidden">
+            <div id="tailor-changes"></div><div id="tailor-keywords"></div>
+            <div class="document-actions">
+              <div class="mode-filter" role="group" aria-label="Resume layout"><button id="btn-tpl-classic" type="button" class="active" aria-pressed="true">Classic</button><button id="btn-tpl-modern" type="button" aria-pressed="false">Modern</button></div>
+              <div class="inline-actions"><button id="btn-save-cv" type="button" class="btn btn-sm">Save edits</button><button id="btn-print-cv" type="button" class="btn btn-sm">Print / PDF</button></div>
+            </div>
+            <div class="cv-tray"><div id="printable-cv" class="cv-sheet classic"></div></div>
+            <details>
+              <summary>Cover letter and contact email</summary>
+              <div class="stack outreach-fields">
+                <label for="tailor-cover" class="field"><span>Cover letter</span><textarea id="tailor-cover" class="textarea" rows="6"></textarea></label>
+                <div><button id="btn-copy-cover" type="button" class="btn btn-sm">Copy cover letter</button></div>
+                <label for="tailor-hr-subject" class="field"><span>Email subject</span><input id="tailor-hr-subject" class="input"></label>
+                <label for="tailor-hr-body" class="field"><span>Email body</span><textarea id="tailor-hr-body" class="textarea" rows="5"></textarea></label>
+                <div class="inline-actions"><a id="btn-mailto-hr" class="btn btn-primary btn-sm hidden">Open email draft</a><button id="btn-copy-hr-email" type="button" class="btn btn-sm">Copy email draft</button></div>
+              </div>
+            </details>
+          </div>
+        </section>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="add-modal" class="modal add-modal" aria-labelledby="add-title">
+    <header class="modal-header"><h2 id="add-title">Add to JobHunter</h2><button id="am-close" type="button" class="btn icon-btn" aria-label="Close add form"><span data-icon="close" aria-hidden="true"></span></button></header>
+    <div class="modal-body stack">
+      <div class="mode-filter" id="add-types" role="group" aria-label="What to add"><button type="button" data-add-type="job" aria-pressed="true" class="active">Job posting</button><button type="button" data-add-type="site" aria-pressed="false">Career site</button></div>
+      <form id="manual-form" class="stack">
+        <label class="field" for="mj-title"><span>Job title <small>Required</small></span><input id="mj-title" class="input" required></label>
+        <div class="field-pair"><label class="field" for="mj-company"><span>Company</span><input id="mj-company" class="input"></label><label class="field" for="mj-location"><span>Location</span><input id="mj-location" class="input"></label></div>
+        <div class="field-pair"><label class="field" for="mj-apply"><span>Application URL</span><input id="mj-apply" class="input" type="url" placeholder="https://"></label><label class="field" for="mj-hr"><span>Contact email</span><input id="mj-hr" class="input" type="email"></label></div>
+        <label class="field" for="mj-desc"><span>Job description <small>Required</small></span><textarea id="mj-desc" class="textarea" rows="5" required></textarea></label>
+        <div id="mj-msg" class="form-feedback" role="status"></div>
+        <div class="form-actions"><button id="btn-submit-manual" type="submit" class="btn btn-primary">Add job</button></div>
+      </form>
+      <form id="site-form" class="stack hidden">
+        <p class="muted">Paste a company careers page or a link to its job board.</p>
+        <label class="field" for="add-source-url"><span>Career site URL <small>Required</small></span><input id="add-source-url" class="input" type="url" placeholder="https://" required></label>
+        <div id="add-source-msg" class="form-feedback" role="status"></div>
+        <div class="form-actions"><button id="btn-submit-source" type="submit" class="btn btn-primary">Add and sync site</button></div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="auth-modal" class="modal add-modal" aria-labelledby="auth-title">
+    <header class="modal-header"><h2 id="auth-title">Your account</h2><button id="auth-close" type="button" class="btn icon-btn" aria-label="Close account dialog"><span data-icon="close" aria-hidden="true"></span></button></header>
+    <div class="modal-body stack">
+      <div id="auth-signed-out" class="stack">
+        <div class="mode-filter" id="auth-types" role="group" aria-label="Account action">
+          <button type="button" data-auth-mode="login" aria-pressed="true" class="active">Sign in</button>
+          <button type="button" data-auth-mode="signup" aria-pressed="false">Create account</button>
+        </div>
+        <form id="auth-form" class="stack">
+          <label id="auth-name-field" class="field hidden" for="auth-name"><span>Name</span><input id="auth-name" class="input" autocomplete="name"></label>
+          <label class="field" for="auth-email"><span>Email</span><input id="auth-email" class="input" type="email" autocomplete="email" required></label>
+          <label class="field" for="auth-password"><span>Password <small>At least 8 characters</small></span><input id="auth-password" class="input" type="password" autocomplete="current-password" minlength="8" required></label>
+          <p id="auth-msg" class="form-feedback" role="status"></p>
+          <div class="form-actions"><button id="auth-submit" type="submit" class="btn btn-primary">Sign in</button></div>
+        </form>
+        <p class="muted">Accounts keep saved jobs, resumes, applications, and alerts separate per person. You can keep browsing anonymously.</p>
+      </div>
+      <div id="auth-signed-in" class="stack hidden">
+        <p id="auth-who" class="muted"></p>
+        <div class="form-actions"><button id="btn-sign-out" type="button" class="btn">Sign out</button></div>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
