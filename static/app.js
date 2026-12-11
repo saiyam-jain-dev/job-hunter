@@ -192,7 +192,7 @@ function showTab(next, focus = false) {
   $("board-summary").classList.toggle("hidden", tab !== "jobs");
   $("btn-ai-search").classList.toggle("hidden", tab === "saved");
   $("btn-fast-sync").classList.toggle("hidden", !account.user?.is_admin || (tab !== "jobs" && tab !== "sources"));
-  $("btn-add-modal").classList.toggle("hidden", ["resume", "applications", "alerts"].includes(tab));
+  $("btn-add-modal").classList.toggle("hidden", ["resume", "applications", "alerts"].includes(tab) || (tab === "sources" && !account.user?.is_admin));
   $("add-label").textContent = tab === "sources" ? "Add career site" : "Add posting";
   document.querySelectorAll(".main-nav [data-tab]").forEach((link) => {
     if (link.dataset.tab === tab) link.setAttribute("aria-current", "page");
@@ -415,6 +415,16 @@ function updatePagination(section, buttonId, shown, total, append, hasItems) {
 
 async function loadJobs({ append = false } = {}) {
   if (tab !== "jobs" && tab !== "saved") return;
+  if (tab === "saved" && !account.user) {
+    clearTimeout(jobs.timer);
+    jobs.request?.abort();
+    $("jobs-meta").textContent = "Saved jobs";
+    $("jobs-pagination").classList.add("hidden");
+    $("smart-plan").classList.add("hidden");
+    $("btn-reset-filters").classList.add("hidden");
+    $("jobs-grid").innerHTML = signInPrompt("Sign in to view saved jobs", "Sign in to save jobs and review them here.");
+    return;
+  }
   clearTimeout(jobs.timer);
   jobs.request?.abort();
   const request = new AbortController();
@@ -530,6 +540,11 @@ function saveMessage(message, isError = false) {
 }
 
 async function toggleSaved(button) {
+  if (!account.user) {
+    toast("Sign in to save jobs.");
+    openAuth("login");
+    return;
+  }
   const id = button.dataset.saveJob;
   if (!id || pendingSaves.has(id)) return;
   const saved = button.getAttribute("aria-pressed") !== "true";
@@ -766,9 +781,12 @@ function updateAccountUI() {
   $("auth-who").textContent = user
     ? `Signed in as ${user.name ? `${user.name} · ` : ""}${user.email}`
     : "";
+  $("resume-signin-prompt")?.classList.toggle("hidden", Boolean(user));
+  $("resume-upload-panel")?.classList.toggle("hidden", !user);
   $("admin-providers-panel")?.classList.toggle("hidden", !isAdmin);
   $("btn-fast-sync")?.classList.toggle("hidden", !isAdmin || (tab !== "jobs" && tab !== "sources"));
   $("btn-deep-sync")?.classList.toggle("hidden", !isAdmin);
+  $("btn-add-modal")?.classList.toggle("hidden", ["resume", "applications", "alerts"].includes(tab) || (tab === "sources" && !isAdmin));
   if (typeof updateApplicationButton === "function" && $("job-modal").open) updateApplicationButton();
 }
 
@@ -814,6 +832,7 @@ async function submitAuth(event) {
     $("auth-password").value = "";
     toast(signup ? "Account created." : `Welcome back, ${data.user.name || data.user.email}.`);
     await loadStats();
+    if (tab === "resume") loadResume();
     refreshResults();
   } catch (error) {
     message.textContent = error.message;

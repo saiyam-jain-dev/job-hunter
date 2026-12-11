@@ -179,7 +179,9 @@ function renderBaseResume() {
   $("btn-save-base")?.classList.toggle("hidden", !editingBase);
   $("btn-cancel-base")?.classList.toggle("hidden", !editingBase);
   if (!base) {
-    preview.textContent = "Your resume will appear here after you import it.";
+    preview.textContent = typeof account !== "undefined" && !account.user
+      ? "Sign in and upload your resume to let AI tailor it for jobs and score your skill matches."
+      : "Upload or paste your resume to see skill matches and let AI tailor it for jobs.";
     return;
   }
   const sheet = document.createElement("div");
@@ -400,10 +402,16 @@ function updateTailorControls() {
   $("btn-tailor-fresh").classList.toggle("hidden", !resumeState.canTailor || !hasDraft);
   $("tailor-empty").classList.toggle("hidden", hasDraft);
   $("tailor-result").classList.toggle("hidden", !hasDraft);
+  const signedIn = typeof account === "undefined" || Boolean(account.user);
   $("jm-open-resume").classList.toggle("hidden", resumeState.canTailor);
+  if (!resumeState.canTailor) {
+    $("jm-open-resume").textContent = signedIn ? "Go to my resume" : "Sign in";
+  }
   $("tailor-empty-message").textContent = resumeState.canTailor
     ? "Create a version of your resume for this role. You can edit the resume, cover letter, and email draft before using them."
-    : "Add a base resume to create an application for this role.";
+    : signedIn
+      ? "Upload your resume to let AI tailor it for this job."
+      : "Sign in and upload your resume so AI can tailor it for this job.";
   for (const id of ["tailor-provider", "btn-tailor", "btn-tailor-fresh", "btn-save-cv"]) $(id).disabled = Boolean(busy);
 }
 
@@ -639,6 +647,10 @@ function initResume() {
   $("jm-mark-applied").addEventListener("click", markJobApplied);
   $("jm-open-resume").addEventListener("click", () => {
     dialog.close();
+    if (typeof account !== "undefined" && !account.user) {
+      openAuth("login");
+      return;
+    }
     switchTab("resume");
     $("resume-dropzone").focus();
   });

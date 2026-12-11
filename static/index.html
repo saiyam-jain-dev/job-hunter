@@ -126,10 +126,15 @@
       <section id="tab-resume" class="hidden" aria-labelledby="page-title">
         <div class="resume-layout">
           <div class="stack">
-            <section id="admin-providers-panel" class="panel hidden">
+            <section id="resume-signin-prompt" class="panel">
+              <h2>Sign in and upload your resume</h2>
+              <p class="muted">Sign in and upload your resume so AI can tailor it for jobs and score your skill matches.</p>
+              <div class="form-actions"><button type="button" class="btn btn-primary" data-open-auth>Sign in</button></div>
+            </section>
+            <section id="resume-upload-panel" class="panel hidden">
               <h2>Base resume</h2>
               <p class="muted">Add your resume to see skill matches and create application drafts from job details.</p>
-              <label class="field resume-provider" for="resume-provider"><span>Parse resume with</span><select id="resume-provider" class="select"><option value="local">On this device</option><option value="auto">Automatic provider</option></select></label>
+              <label class="field resume-provider" for="resume-provider"><span>Parse resume with</span><select id="resume-provider" class="select"><option value="local">On this device</option><option value="auto">Automatic AI</option></select></label>
               <p id="resume-status" class="hidden" role="status"></p>
               <button type="button" id="resume-dropzone" class="dropzone"><span data-icon="upload" aria-hidden="true"></span><strong id="dropzone-label">Choose a file or drop it here</strong><span class="muted">PDF, DOCX, TXT, or Markdown</span></button>
               <input id="resume-file" type="file" accept=".pdf,.docx,.txt,.md" hidden>
