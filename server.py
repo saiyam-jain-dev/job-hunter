@@ -454,7 +454,10 @@ def _fts_expression(terms: list[str], operator: str, limit: int) -> str:
     for term in terms:
         if any(char.isalnum() for char in term):
             escaped = term.replace('"', '""')
-            quoted.append(f'"{escaped}"*')
+            # Avoid 1-2 char prefix wildcards (e.g. "ai"* matching air/aim/etc.)
+            # which force huge FTS5 posting-list scans on small VMs.
+            suffix = "*" if len(escaped) >= 3 else ""
+            quoted.append(f'"{escaped}"{suffix}')
             if len(quoted) == limit:
                 break
     return f" {operator} ".join(quoted)
@@ -693,9 +696,12 @@ def _read_jobs(
             # expression forced a full scan + sort over every active job).
             where.append("j.posted_at >= ?")
             params.append(cutoff_date)
+        fts_cte = ""
+        fts_cte_params: list[Any] = []
         if fts_expr:
-            where.append("j.id IN (SELECT job_id FROM jobs_fts WHERE jobs_fts MATCH ?)")
-            params.append(fts_expr)
+            fts_cte = "WITH fts_hits AS MATERIALIZED (SELECT job_id FROM jobs_meta_fts WHERE jobs_meta_fts MATCH ?) "
+            fts_cte_params = [fts_expr]
+            where.append("j.id IN (SELECT job_id FROM fts_hits)")
         if platform:
             where.append("j.platform = ?")
             params.append(platform)
@@ -732,8 +738,8 @@ def _read_jobs(
             params.append(f"%{_escape_like(salary)}%")
         where_sql = " AND ".join(where)
         total = conn.execute(
-            f"SELECT COUNT(*) FROM jobs j {saved_join} WHERE {where_sql}",
-            (*join_params, *params),
+            f"{fts_cte}SELECT COUNT(*) FROM jobs j {saved_join} WHERE {where_sql}",
+            (*fts_cte_params, *join_params, *params),
         ).fetchone()[0]
 
         date_order = "ASC" if sort == "oldest" else "DESC"
@@ -746,13 +752,13 @@ def _read_jobs(
             # LIMIT applied - tens of seconds on a small VM.
             candidate_rows = conn.execute(
                 f"""
-                SELECT j.*, s.job_id IS NOT NULL AS is_saved
+                {fts_cte}SELECT j.*, s.job_id IS NOT NULL AS is_saved
                 FROM jobs j {saved_join}
                 WHERE {where_sql}
                 ORDER BY {order_by}
                 LIMIT ?
                 """,
-                (*join_params, *params, _MATCH_SORT_CANDIDATES),
+                (*fts_cte_params, *join_params, *params, _MATCH_SORT_CANDIDATES),
             ).fetchall()
 
             def _match_score(row: Any) -> int:
@@ -766,15 +772,29 @@ def _read_jobs(
             )
             rows = scored[offset : offset + limit]
         else:
+            # List responses only need a 260-char excerpt unless matcher needs
+            # the full description, avoiding large disk reads on small VMs.
+            cols = (
+                "j.*"
+                if matcher
+                else (
+                    "j.id, j.platform, j.company, j.title, j.location, j.work_mode, "
+                    "j.job_type, j.department, j.salary, j.experience, "
+                    "j.exp_min_years, j.exp_max_years, j.apply_url, j.source_url, "
+                    "j.hr_emails, j.has_hr_email, j.skills_json, "
+                    "substr(j.description, 1, 261) AS description, "
+                    "j.posted_at, j.fetched_at"
+                )
+            )
             rows = conn.execute(
                 f"""
-                SELECT j.*, s.job_id IS NOT NULL AS is_saved
+                {fts_cte}SELECT {cols}, s.job_id IS NOT NULL AS is_saved
                 FROM jobs j {saved_join}
                 WHERE {where_sql}
                 ORDER BY {order_by}
                 LIMIT ? OFFSET ?
                 """,
-                (*join_params, *params, limit, offset),
+                (*fts_cte_params, *join_params, *params, limit, offset),
             ).fetchall()
         return {
             "total": total,
@@ -922,6 +942,9 @@ def cleanup_stale_jobs(max_age_days: int = 30) -> dict[str, int]:
             )
             conn.execute(
                 f"DELETE FROM jobs_fts WHERE job_id IN ({placeholders})", chunk
+            )
+            conn.execute(
+                f"DELETE FROM jobs_meta_fts WHERE job_id IN ({placeholders})", chunk
             )
         # Deactivate sources that no longer have any active fresh jobs. Only
         # sources that have actually had jobs (EXISTS below) qualify: a
@@ -1105,6 +1128,7 @@ async def _maybe_enrich_job(job_id: str, row_dict: dict[str, Any]) -> dict[str, 
             ),
         )
         conn.execute("DELETE FROM jobs_fts WHERE job_id = ?", (job_id,))
+        conn.execute("DELETE FROM jobs_meta_fts WHERE job_id = ?", (job_id,))
         conn.execute(
             """
             INSERT INTO jobs_fts (job_id, title, company, location, department, skills_text, description)
@@ -1118,6 +1142,20 @@ async def _maybe_enrich_job(job_id: str, row_dict: dict[str, Any]) -> dict[str, 
                 enriched["department"],
                 " ".join(enriched["skills"]),
                 enriched["description"],
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO jobs_meta_fts (job_id, title, company, location, department, skills_text)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                enriched["title"],
+                enriched["company"],
+                enriched["location"],
+                enriched["department"],
+                " ".join(enriched["skills"]),
             ),
         )
         conn.commit()

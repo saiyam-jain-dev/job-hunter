@@ -80,17 +80,35 @@ def utc_iso(dt: datetime | None = None) -> str:
     return (dt or utc_now()).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, ""))
+    except (TypeError, ValueError):
+        return default
+
+
 def get_conn() -> sqlite3.Connection:
-    """Open a tuned WAL-mode SQLite connection for fast concurrent reads & batch writes."""
+    """Open a tuned WAL-mode SQLite connection for fast concurrent reads & batch writes.
+
+    Cache/mmap sizes are per-connection and env-tunable
+    (JH_SQLITE_CACHE_KIB negative = KiB, JH_SQLITE_MMAP_BYTES,
+    JH_SQLITE_TIMEOUT_SECONDS). Defaults assume a small VM: the old
+    64 MB cache x many threadpool connections + 256 MB mmap each can
+    exhaust a 1 GB box. Busy timeout also bounds how long a request
+    waits on a locked DB (fail fast -> UI retry beats a 60s hang).
+    """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    timeout = max(1, _env_int("JH_SQLITE_TIMEOUT_SECONDS", 10))
+    cache_kib = _env_int("JH_SQLITE_CACHE_KIB", -16384)
+    mmap_bytes = max(0, _env_int("JH_SQLITE_MMAP_BYTES", 67108864))
+    conn = sqlite3.connect(DB_PATH, timeout=float(timeout), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
     conn.execute("PRAGMA temp_store = MEMORY;")
-    conn.execute("PRAGMA mmap_size = 268435456;")
-    conn.execute("PRAGMA cache_size = -65536;")
+    conn.execute(f"PRAGMA mmap_size = {mmap_bytes};")
+    conn.execute(f"PRAGMA cache_size = {cache_kib};")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
@@ -201,6 +219,8 @@ def init_db() -> None:
                 ON jobs(source_id);
             CREATE INDEX IF NOT EXISTS idx_jobs_fetched
                 ON jobs(is_active, fetched_at);
+            CREATE INDEX IF NOT EXISTS idx_jobs_active_posted_fetched
+                ON jobs(is_active, posted_at DESC, fetched_at DESC, id ASC);
 
             CREATE TABLE IF NOT EXISTS saved_jobs (
                 job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE
@@ -215,6 +235,17 @@ def init_db() -> None:
                 skills_text,
                 description,
                 tokenize='porter unicode61'
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS jobs_meta_fts USING fts5(
+                job_id UNINDEXED,
+                title,
+                company,
+                location,
+                department,
+                skills_text,
+                tokenize='porter unicode61',
+                prefix='2 3'
             );
 
             CREATE TABLE IF NOT EXISTS resumes (
@@ -260,6 +291,14 @@ def init_db() -> None:
         _ensure_column(conn, "jobs", "exp_max_years", "INTEGER")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_exp ON jobs(exp_min_years, exp_max_years)")
         _backfill_experience_columns(conn)
+        if conn.execute("SELECT 1 FROM jobs WHERE is_active = 1 LIMIT 1").fetchone() and not conn.execute("SELECT 1 FROM jobs_meta_fts LIMIT 1").fetchone():
+            conn.execute(
+                """
+                INSERT INTO jobs_meta_fts (job_id, title, company, location, department, skills_text)
+                SELECT id, title, company, location, department, COALESCE(skills_json, '')
+                FROM jobs WHERE is_active = 1
+                """
+            )
         conn.execute("PRAGMA user_version = 1")
         conn.commit()
         seed_sources(conn)
@@ -590,12 +629,20 @@ def bulk_upsert_jobs(conn: sqlite3.Connection, source_id: int, jobs: list[dict[s
             chunk = fts_changed_ids[start : start + 400]
             placeholders = ",".join("?" for _ in chunk)
             conn.execute(f"DELETE FROM jobs_fts WHERE job_id IN ({placeholders})", chunk)
+            conn.execute(f"DELETE FROM jobs_meta_fts WHERE job_id IN ({placeholders})", chunk)
         conn.executemany(
             """
             INSERT INTO jobs_fts (job_id, title, company, location, department, skills_text, description)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             fts_rows,
+        )
+        conn.executemany(
+            """
+            INSERT INTO jobs_meta_fts (job_id, title, company, location, department, skills_text)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [row[:6] for row in fts_rows],
         )
 
     return len(jobs_by_id), changed
@@ -621,6 +668,7 @@ def close_missing_jobs(conn: sqlite3.Connection, source_id: int, active_ids: set
         placeholders = ",".join("?" for _ in chunk)
         conn.execute(f"UPDATE jobs SET is_active = 0 WHERE id IN ({placeholders})", chunk)
         conn.execute(f"DELETE FROM jobs_fts WHERE job_id IN ({placeholders})", chunk)
+        conn.execute(f"DELETE FROM jobs_meta_fts WHERE job_id IN ({placeholders})", chunk)
     return len(missing_ids)
 
 
